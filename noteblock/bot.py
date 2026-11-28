@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import logging
 import os
+import ssl
 from pathlib import Path
 
 import aiohttp
+import certifi
 import discord
 from discord import app_commands
 from discord.ext import commands
@@ -35,7 +37,11 @@ class NoteBlock(commands.Bot):
         )
 
     async def setup_hook(self) -> None:
-        self.http_session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15))
+        ssl_ctx = ssl.create_default_context(cafile=certifi.where())
+        self.http_session = aiohttp.ClientSession(
+            timeout=aiohttp.ClientTimeout(total=15),
+            connector=aiohttp.TCPConnector(ssl=ssl_ctx),
+        )
         await self.add_cog(Music(self))
 
         dev_guild = os.getenv("DEV_GUILD_ID")
