@@ -109,23 +109,21 @@ class Music(commands.Cog):
     async def play(self, interaction: discord.Interaction, query: str) -> None:
         member = interaction.user
         if not isinstance(member, discord.Member) or not member.voice or not member.voice.channel:
-            await interaction.response.send_message(
-                "🔇 Join a voice channel first.", ephemeral=True
-            )
+            await interaction.response.send_message("Join a voice channel first.", ephemeral=True)
             return
         channel = member.voice.channel
 
         vc = interaction.guild.voice_client
         if isinstance(vc, discord.VoiceClient) and vc.channel != channel and vc.is_playing():
             await interaction.response.send_message(
-                f"🎶 I'm already playing in {vc.channel.mention}. Join that channel.",
+                f"I'm already playing in {vc.channel.mention}. Join that channel.",
                 ephemeral=True,
             )
             return
 
         if sources.youtube_blocked() and sources.is_youtube_link(query):
             await interaction.response.send_message(
-                f"⚠️ {sources.YOUTUBE_BLOCKED_MESSAGE}", ephemeral=True
+                f"{sources.YOUTUBE_BLOCKED_MESSAGE}", ephemeral=True
             )
             return
 
@@ -134,11 +132,11 @@ class Music(commands.Cog):
         try:
             tracks = await sources.resolve(query, self.bot.spotify, self.bot.http_session)
         except sources.SourceError as e:
-            await interaction.followup.send(f"❌ {e}", suppress_embeds=True)
+            await interaction.followup.send(f"{e}", suppress_embeds=True)
             return
         except Exception:
             log.exception("Failed to resolve %r", query)
-            await interaction.followup.send("❌ Something went wrong while looking up the track.")
+            await interaction.followup.send("Something went wrong while looking up the track.")
             return
 
         try:
@@ -149,7 +147,7 @@ class Music(commands.Cog):
         except (discord.ClientException, TimeoutError) as e:
             log.warning("Voice connect failed: %s", e)
             await interaction.followup.send(
-                "❌ Can't connect to the voice channel. Check my permissions (Connect/Speak)."
+                "Can't connect to the voice channel. Check my permissions (Connect/Speak)."
             )
             return
 
@@ -161,9 +159,9 @@ class Music(commands.Cog):
         if tracks.artist:
             artist = discord.utils.escape_markdown(tracks.artist)
             which = "latest" if tracks.latest else "top"
-            msg = f"📜 Added {which} **{len(tracks)}** tracks by **{artist}** to the queue."
+            msg = f"Added {which} **{len(tracks)}** tracks by **{artist}** to the queue."
         elif len(tracks) > 1:
-            msg = f"📜 Added **{len(tracks)}** tracks to the queue."
+            msg = f"Added **{len(tracks)}** tracks to the queue."
         elif was_idle:
             # The player edits this reply into the "Now playing" message once the track starts.
             # Send it before queueing so the player can't pick the track up without it.
@@ -174,9 +172,9 @@ class Music(commands.Cog):
                 )
             except discord.HTTPException as e:
                 log.warning("Couldn't send the loading message: %s", e)
-                msg = f"▶️ Starting {track_link(tracks[0])}"
+                msg = f"Starting {track_link(tracks[0])}"
         else:
-            msg = f"➕ Queued: {track_link(tracks[0])} (position {player.queue.qsize() + 1})"
+            msg = f"Queued: {track_link(tracks[0])} (position {player.queue.qsize() + 1})"
 
         for t in tracks:
             player.add(t)
@@ -192,7 +190,7 @@ class Music(commands.Cog):
             return
         skipped = player.skip()
         title = track_link(skipped) if skipped else "track"
-        await interaction.response.send_message(f"⏭️ Skipped: {title}", suppress_embeds=True)
+        await interaction.response.send_message(f"Skipped: {title}", suppress_embeds=True)
 
     @app_commands.command(name="queue", description="Show the track queue")
     @app_commands.guild_only()
@@ -201,7 +199,7 @@ class Music(commands.Cog):
         if player is None or (player.current is None and player.queue.empty()):
             await interaction.response.send_message("The queue is empty.", ephemeral=True)
             return
-        embed = discord.Embed(title="📜 Queue", color=EMBED_COLOR)
+        embed = discord.Embed(title="Queue", color=EMBED_COLOR)
         if player.current:
             embed.add_field(name="Now playing", value=track_link(player.current), inline=False)
         upcoming = player.upcoming
@@ -224,7 +222,7 @@ class Music(commands.Cog):
             await interaction.response.send_message("The queue is already empty.", ephemeral=True)
             return
         noun = "track" if removed == 1 else "tracks"
-        await interaction.response.send_message(f"🧹 Cleared {removed} {noun} from the queue.")
+        await interaction.response.send_message(f"Cleared {removed} {noun} from the queue.")
 
     @app_commands.command(name="stop", description="Stop the music, clear the queue and leave")
     @app_commands.guild_only()
@@ -237,7 +235,7 @@ class Music(commands.Cog):
             await player.destroy()
         elif interaction.guild.voice_client:
             await interaction.guild.voice_client.disconnect(force=True)
-        await interaction.response.send_message("⏹️ Stopped. Bye!")
+        await interaction.response.send_message("Stopped. Bye!")
 
 
 def main() -> None:

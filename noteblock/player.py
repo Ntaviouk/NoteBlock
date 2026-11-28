@@ -200,7 +200,7 @@ def fmt_duration(seconds: int | None) -> str:
 
 
 def loading_text(track: Track) -> str:
-    return f"⏳ Loading **{discord.utils.escape_markdown(track.title)}**…"
+    return f"Loading **{discord.utils.escape_markdown(track.title)}**…"
 
 
 def track_link(track: Track) -> str:
@@ -289,7 +289,7 @@ class GuildPlayer:
                 async with asyncio.timeout(IDLE_TIMEOUT):
                     track = await self.queue.get()
             except TimeoutError:
-                await self._say("💤 The queue is empty — leaving the channel.")
+                await self._say("The queue is empty — leaving the channel.")
                 await self.destroy()
                 return
 
@@ -308,14 +308,14 @@ class GuildPlayer:
                 until = youtube_blocked_until()
                 if track.status_message or until != self._blocked_notice:
                     self._blocked_notice = until
-                    await self._announce(track, f"⚠️ {e}", None)
+                    await self._announce(track, f"{e}", None)
                 continue
             except SourceError as e:
-                await self._announce(track, f"⚠️ {e} Skipping.", None)
+                await self._announce(track, f"{e} Skipping.", None)
                 continue
             except Exception:
                 log.exception("Failed to prepare %s", track.query)
-                await self._announce(track, f"⚠️ Couldn't play “{track.title}”. Skipping.", None)
+                await self._announce(track, f"Couldn't play “{track.title}”. Skipping.", None)
                 continue
 
             try:
@@ -327,7 +327,7 @@ class GuildPlayer:
             if not ready:
                 source.cleanup()
                 log.error("No audio arrived for %s", track.query)
-                await self._announce(track, f"⚠️ Couldn't play “{track.title}”. Skipping.", None)
+                await self._announce(track, f"Couldn't play “{track.title}”. Skipping.", None)
                 continue
 
             self.current = track
@@ -338,7 +338,7 @@ class GuildPlayer:
                 source.cleanup()
                 self.current = None
                 if track.status_message:
-                    await self._announce(track, f"⚠️ Couldn't play “{track.title}”. Skipping.", None)
+                    await self._announce(track, f"Couldn't play “{track.title}”. Skipping.", None)
                 continue
 
             await self._announce(track, None, self.now_playing_embed())
@@ -347,7 +347,7 @@ class GuildPlayer:
 
     def now_playing_embed(self) -> discord.Embed:
         track = self.current
-        embed = discord.Embed(title="🎵 Now playing", color=EMBED_COLOR)
+        embed = discord.Embed(title="Now playing", color=EMBED_COLOR)
         if track is None:
             embed.description = "Nothing is playing."
             return embed
