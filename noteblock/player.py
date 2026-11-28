@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
 from typing import TYPE_CHECKING
 
 import discord
 
-from .sources import SourceError, Track
+from .sources import SourceError, Track, ytdlp_cli_args
 
 if TYPE_CHECKING:
     from .bot import NoteBlock
@@ -18,7 +21,71 @@ log = logging.getLogger(__name__)
 
 IDLE_TIMEOUT = 5 * 60  # leave the voice channel after this many seconds with an empty queue
 EMBED_COLOR = 0x8B5A3C  # note block brown
-FFMPEG_BEFORE = "-nostdin -reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5"
+
+
+class YTDLPAudio(discord.FFmpegOpusAudio):
+    """Opus audio that yt-dlp downloads and pipes into FFmpeg.
+
+    YouTube rejects stream URLs fetched by anything but yt-dlp, so yt-dlp does the downloading.
+    ``cleanup()`` also reaps the yt-dlp process so skipping/stopping never leaves orphans.
+    """
+
+    def __init__(self, page_url: str) -> None:
+        # With "-o -" yt-dlp still writes fragment files (DASH/HLS) into its working directory,
+        # so give every process its own scratch directory and delete it on cleanup.
+        self._workdir: str | None = tempfile.mkdtemp(prefix="noteblock-")
+        self._ytdlp: subprocess.Popen | None = None
+        try:
+            self._ytdlp = self._spawn(page_url)
+            super().__init__(
+                self._ytdlp.stdout, pipe=True, before_options="-nostdin", options="-vn"
+            )
+        except BaseException:
+            self._stop_ytdlp()
+            raise
+
+    def _spawn(self, page_url: str) -> subprocess.Popen:
+        return subprocess.Popen(
+            [sys.executable, "-m", "yt_dlp", *ytdlp_cli_args(), page_url],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,  # never PIPE it undrained: a full pipe would stall yt-dlp
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            cwd=self._workdir,
+        )
+
+    def _stop_ytdlp(self) -> None:
+        proc, self._ytdlp = getattr(self, "_ytdlp", None), None
+        if proc is not None:
+            try:
+                if sys.platform == "win32":
+                    # A venv's python.exe is a launcher that runs the real interpreter as a child,
+                    # so kill the whole tree or the child lingers (holding the scratch dir).
+                    subprocess.run(
+                        ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        creationflags=subprocess.CREATE_NO_WINDOW,
+                        timeout=10,
+                        check=False,
+                    )
+                proc.kill()
+                proc.wait(timeout=5)
+            except (OSError, subprocess.SubprocessError):
+                log.warning("Couldn't stop yt-dlp process %s", proc.pid)
+            if proc.stdout is not None:
+                try:
+                    proc.stdout.close()
+                except OSError:
+                    pass
+        workdir, self._workdir = getattr(self, "_workdir", None), None
+        if workdir:
+            shutil.rmtree(workdir, ignore_errors=True)
+
+    def cleanup(self) -> None:
+        super().cleanup()
+        self._stop_ytdlp()
 
 
 def fmt_duration(seconds: int | None) -> str:
@@ -66,12 +133,8 @@ class GuildPlayer:
         self.bot.loop.call_soon_threadsafe(self._next.set)
 
     @staticmethod
-    def _source(track: Track) -> discord.FFmpegOpusAudio:
-        before = FFMPEG_BEFORE
-        if track.headers:
-            headers = "".join(f"{k}: {v}\r\n" for k, v in track.headers.items())
-            before += f" -headers {shlex.quote(headers)}"
-        return discord.FFmpegOpusAudio(track.stream_url, before_options=before, options="-vn")
+    def _source(track: Track) -> YTDLPAudio:
+        return YTDLPAudio(track.source_url or track.query)
 
     async def _loop(self) -> None:
         while not self._closed:

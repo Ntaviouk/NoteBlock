@@ -62,6 +62,22 @@ def _cookie_file() -> str | None:
 _COOKIE_FILE = _cookie_file()
 
 
+def ytdlp_cli_args() -> list[str]:
+    """Arguments for ``python -m yt_dlp`` that make it stream the best audio track to stdout."""
+    args = [
+        *("-f", "bestaudio/best"),
+        *("-o", "-"),
+        "--quiet",
+        "--no-warnings",
+        "--no-part",
+        "--no-playlist",
+        *("--source-address", "0.0.0.0"),  # same IPv4 address as the extraction (URLs are IP-bound)
+    ]
+    if _COOKIE_FILE:
+        args += ["--cookies", _COOKIE_FILE]
+    return args
+
+
 def _ydl_opts(*, flat: bool) -> dict:
     opts = {
         "format": "bestaudio/best",
@@ -111,11 +127,13 @@ class Track:
     thumbnail: str | None = None
     requester: str = ""
     stream_url: str | None = None
+    source_url: str | None = None  # page URL yt-dlp resolved this track to (what it downloads)
     headers: dict[str, str] = field(default_factory=dict)
     resolved_at: float = 0.0
 
     def apply_info(self, info: dict) -> None:
         self.stream_url = info.get("url")
+        self.source_url = info.get("webpage_url") or info.get("original_url") or self.source_url
         self.headers = info.get("http_headers") or {}
         self.title = info.get("title") or self.title
         self.duration = _int(info.get("duration")) or self.duration
