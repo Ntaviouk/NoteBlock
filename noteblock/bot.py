@@ -193,6 +193,17 @@ class Music(commands.Cog):
             embed.add_field(name="Up next", value="\n".join(lines)[:1024], inline=False)
         await interaction.response.send_message(embed=embed)
 
+    @app_commands.command(name="clear", description="Clear the queue")
+    @app_commands.guild_only()
+    async def clear(self, interaction: discord.Interaction) -> None:
+        player = self.bot.players.get(interaction.guild_id)
+        removed = player.clear() if player else 0
+        if not removed:
+            await interaction.response.send_message("The queue is already empty.", ephemeral=True)
+            return
+        noun = "track" if removed == 1 else "tracks"
+        await interaction.response.send_message(f"🧹 Cleared {removed} {noun} from the queue.")
+
     @app_commands.command(name="stop", description="Stop the music, clear the queue and leave")
     @app_commands.guild_only()
     async def stop(self, interaction: discord.Interaction) -> None:
