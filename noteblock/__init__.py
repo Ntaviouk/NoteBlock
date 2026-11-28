@@ -1,0 +1,1 @@
+"""NoteBlock — Discord music bot."""
