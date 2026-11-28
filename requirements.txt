@@ -1,4 +1,6 @@
 discord.py[voice]>=2.6.4
+# davey 0.2.0 never marks the DAVE session ready -> bots are silent in E2EE voice channels
+davey==0.1.7
 yt-dlp[default]>=2025.11.12
 spotipy>=2.25.1
 aiohttp>=3.10

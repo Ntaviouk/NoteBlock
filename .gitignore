@@ -6,3 +6,4 @@ venv/
 *.log
 .ruff_cache/
 cookies.txt
+.cache
