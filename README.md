@@ -40,6 +40,7 @@
 - Artist links queue that artist's top 10 tracks: a Spotify artist, a SoundCloud user (their 10 popular tracks) or a YouTube channel (its 10 most popular videos).
 - Disconnects automatically after 5 minutes with an empty queue, or when no humans are left in the voice channel.
 - Sets its own avatar from `assets/logo.png` on startup if the bot account has none.
+- Gets YouTube PO tokens from a [bgutil](https://github.com/Brainicism/bgutil-ytdlp-pot-provider) provider that the Docker image runs next to the bot (see [YouTube PO tokens](#youtube-po-tokens)).
 - Ships with a `Dockerfile`, a Heroku manifest and a GitHub Actions workflow for checks and deployment.
 
 ## Commands
@@ -97,7 +98,8 @@ Limits and behavior:
 ├── .github/workflows/
 │   └── deploy.yml            # CI/CD: checks and Heroku deployment
 ├── .env.example              # Template for environment variables
-├── Dockerfile                # Container image (Python, FFmpeg, libopus, deno)
+├── docker-entrypoint.sh      # Container start: PO token provider in the background, then the bot
+├── Dockerfile                # Container image (Python, FFmpeg, libopus, deno, PO token provider on Node.js)
 ├── heroku.yml                # Heroku container build config (worker)
 ├── pyproject.toml            # Project metadata and ruff configuration
 └── requirements.txt          # Python dependencies
@@ -108,10 +110,11 @@ Limits and behavior:
 - Python 3.11 or newer (the Docker image and CI use Python 3.12)
 - FFmpeg available in `PATH` (included in the Docker image)
 - Optional: [deno](https://deno.com), a JavaScript runtime that yt-dlp uses for YouTube (included in the Docker image)
+- Optional: a [bgutil](https://github.com/Brainicism/bgutil-ytdlp-pot-provider) PO token provider server (Node.js 22+ or deno 2+; included and started automatically in the Docker image, see [YouTube PO tokens](#youtube-po-tokens))
 - A Discord bot token
 - Optional: Spotify API credentials, for albums and playlists
 
-Python dependencies (`requirements.txt`): `discord.py[voice]`, `davey` (pinned, see [Troubleshooting](#troubleshooting)), `yt-dlp[default]`, `spotipy`, `aiohttp`, `python-dotenv`.
+Python dependencies (`requirements.txt`): `discord.py[voice]`, `davey` (pinned, see [Troubleshooting](#troubleshooting)), `yt-dlp[default]`, `bgutil-ytdlp-pot-provider` (pinned), `spotipy`, `aiohttp`, `python-dotenv`.
 
 ## Getting started
 
@@ -163,6 +166,8 @@ The bot reads its configuration from environment variables. For local runs they 
 | `DEV_GUILD_ID` | No | Server (guild) ID for instant slash command sync. |
 | `YTDLP_COOKIES` | No | Contents of `cookies.txt` (Netscape format), for when YouTube blocks the server. |
 | `YTDLP_COOKIES_B64` | No | Base64 of `cookies.txt`; used instead of `YTDLP_COOKIES` when set. Recommended for Heroku, because web forms can mangle tabs. |
+| `POT_PROVIDER_URL` | No | Base URL of the PO token provider. Set to `http://127.0.0.1:4416` in the Docker image, where the provider is started automatically; empty (the default when running locally) means yt-dlp's own defaults. See [YouTube PO tokens](#youtube-po-tokens). |
+| `YTDLP_PLAYER_CLIENTS` | No | Comma-separated YouTube player clients used while `POT_PROVIDER_URL` is set. Default: `default,mweb` (`default` = yt-dlp's own choice for the session). |
 
 Global slash command sync can take up to an hour. If `DEV_GUILD_ID` is set, commands are synced to that server immediately. This is convenient during development, but the commands are then registered only on that server. Leave the variable empty in production.
 
@@ -228,7 +233,10 @@ The workflow **CI/CD** (`.github/workflows/deploy.yml`) runs on pushes to `main`
 3. `ruff check .` (lint).
 4. `ruff format --check .` (formatting).
 5. Import check: `python -c "import noteblock.bot, noteblock.player, noteblock.sources"`.
-6. `docker build -t noteblock .`
+6. Check that the `bgutil-ytdlp-pot-provider` version in `requirements.txt` equals `BGUTIL_VERSION` in the `Dockerfile`.
+7. `docker build -t noteblock .`
+8. Smoke test: runs the container's own startup (`docker-entrypoint.sh`) with a command that pings the PO token provider, so the build fails if the provider doesn't start. No secrets are needed.
+9. Smoke test (informational, never fails the build): asks the provider for a PO token, which needs YouTube to be reachable from the runner.
 
 **`deploy` job** (runs after `check` passes, and only for pushes or manual dispatch on `main`, never for pull requests). It uses the `production` environment, so it waits for manual approval before it starts (see [Manual deploy approval](#manual-deploy-approval)). Once approved:
 
@@ -276,6 +284,28 @@ Web forms (such as the Heroku Dashboard) can turn the tabs in `cookies.txt` into
 - bash: `base64 -w0 cookies.txt`
 
 Paste the result into `YTDLP_COOKIES_B64` (for example `heroku config:set YTDLP_COOKIES_B64="..."`). To check that the cookies loaded, look in the Heroku logs (`heroku logs --tail`) for the line `YouTube cookies loaded: N cookies (M malformed lines dropped), auth cookies present: yes`. A warning there means no cookies were parsed or the login cookies (`SID`, `__Secure-3PSID`, `LOGIN_INFO`) are missing, so export the file again while logged in to YouTube.
+
+<a id="youtube-po-tokens"></a>
+**YouTube PO tokens.**
+YouTube checks that a client is a real browser by asking for a *PO token* (proof of origin) in addition to cookies; requests from data-center IP addresses without one are often answered with "Sign in to confirm you're not a bot". yt-dlp can't create these tokens by itself, so it supports provider plugins. NoteBlock uses [bgutil-ytdlp-pot-provider](https://github.com/Brainicism/bgutil-ytdlp-pot-provider), the plugin that yt-dlp's [PO Token Guide](https://github.com/yt-dlp/yt-dlp/wiki/PO-Token-Guide) recommends:
+
+- The Python plugin (`bgutil-ytdlp-pot-provider` in `requirements.txt`, pinned) is picked up by yt-dlp automatically. It asks a local HTTP server for tokens.
+- The server (the plugin's Node.js code, copied from the official `brainicism/bgutil-ytdlp-pot-provider` image at the same pinned version) is part of the Docker image. `docker-entrypoint.sh` starts it on `127.0.0.1:4416` before the bot, waits up to 45 seconds until it answers and then runs `python -m noteblock`. If the server exits it is restarted in the background (with a growing delay after quick failures); if it never starts, the bot still runs, just without PO tokens. Its V8 heap is capped at 96 MB (`POT_MAX_HEAP_MB`).
+- `POT_PROVIDER_URL` (`http://127.0.0.1:4416` in the image) tells the bot where the server is. The bot then asks yt-dlp, both for the extraction and for the download process, to use the provider at that URL (`youtubepot-bgutilhttp:base_url`) and the player clients `default,mweb` (`YTDLP_PLAYER_CLIENTS` changes them). `default` is yt-dlp's own choice, which changes between versions; `mweb` is the client the PO Token Guide recommends and supports cookies. If you set `POT_PROVIDER_URL` to another address, the entrypoint doesn't start a local server. Without `POT_PROVIDER_URL` (for example when running `python -m noteblock` locally) yt-dlp uses its defaults; the plugin still looks for a server on `127.0.0.1:4416` by itself and quietly skips it if there is none.
+- To run the server locally, follow the plugin's README or use `docker run --rm -p 127.0.0.1:4416:4416 brainicism/bgutil-ytdlp-pot-provider:2.0.2-node`, and set `POT_PROVIDER_URL=http://127.0.0.1:4416` in `.env`.
+
+A PO token is no guarantee: YouTube can still block data-center IPs, so the account cookies stay necessary (see above).
+
+To check it on Heroku, look in `heroku logs --tail` for these lines at startup:
+
+```text
+[entrypoint] PO token provider is up on 127.0.0.1:4416
+noteblock.sources: PO token provider reachable at http://127.0.0.1:4416 (bgutil 2.0.2)
+```
+
+`PO token provider at ... is not reachable` is logged as a warning (once) when the server doesn't answer, at startup or after a failed YouTube lookup; extraction then continues with the clients that need no PO token. `[entrypoint] PO token provider exited with status N; restarting` means the server crashed (for example out of memory). For a deeper check, run a one-off dyno that starts the provider first, for example `heroku run --type worker -a my-noteblock "sh /app/docker-entrypoint.sh python -m yt_dlp -v --simulate https://www.youtube.com/watch?v=dQw4w9WgXcQ"` (add the cookies with `--cookies` if you have a file there). Its output lists `PO Token Providers: bgutil:http-2.0.2` and `Generating a gvs PO Token for mweb client via bgutil HTTP server`.
+
+Memory: the server stays resident next to the bot, yt-dlp and FFmpeg processes, using roughly 130-200 MB (Node.js, jsdom and a native canvas library). That fits the 512 MB of an Eco dyno for a few servers at once, but watch `heroku logs` for `R14` (memory quota exceeded) errors and move to a bigger dyno if they appear.
 
 **Spotify: error on a playlist.**
 The bot replies "Spotify returned no data (private playlist?)." Private playlists and Spotify-generated or editorial playlists (Daily Mix, Discover Weekly and similar) are not available through the public API. Make the playlist public or copy it into your own. For albums and playlists, also check that both `SPOTIFY_CLIENT_ID` and `SPOTIFY_CLIENT_SECRET` are set.
