@@ -31,9 +31,10 @@
 ## Features
 
 - Plays audio in voice channels from YouTube (videos, YouTube Music, playlists), SoundCloud and Spotify (tracks, albums, playlists).
-- Accepts a plain-text query instead of a link and plays the first YouTube search result.
+- Accepts a plain-text query instead of a link. It is searched on Spotify first when Spotify credentials are set, and the audio is then found on YouTube; without credentials (or without a match) the first YouTube search result is played.
+- Passes the audio through without re-encoding when the source is Opus (as on YouTube), so there is no quality loss. Other sources are encoded at the voice channel's bitrate.
 - Per-server queue with a playback loop; the queue and player state are kept in memory.
-- Slash-command interface (`/play`, `/skip`, `/queue`, `/stop`). No privileged gateway intents are required.
+- Slash-command interface (`/play`, `/skip`, `/queue`, `/clear`, `/stop`). No privileged gateway intents are required.
 - Adds up to 100 tracks from a single album or playlist link.
 - Disconnects automatically after 5 minutes with an empty queue, or when no humans are left in the voice channel.
 - Sets its own avatar from `assets/logo.png` on startup if the bot account has none.
@@ -46,6 +47,7 @@
 | `/play <link or query>` | Adds a track, album or playlist to the queue. You must be in a voice channel. The bot joins it and starts playback. |
 | `/skip` | Skips the current track. |
 | `/queue` | Shows the current track and the first 10 tracks in the queue. |
+| `/clear` | Removes all upcoming tracks from the queue. The current track keeps playing. |
 | `/stop` | Stops playback, clears the queue and leaves the channel. |
 
 All commands are guild-only (they are not available in DMs). The bot's reply messages are written in English; they are string literals in `noteblock/bot.py`, `noteblock/player.py` and `noteblock/sources.py`.
@@ -55,13 +57,18 @@ All commands are guild-only (they are not available in DMs). The bot's reply mes
 | Input | How it is handled |
 |---|---|
 | YouTube (videos, `music.youtube.com`, playlists) and SoundCloud links | Resolved and streamed through yt-dlp. A `watch?v=...&list=...` link adds only that video; a `/playlist?list=...` link adds the playlist. |
-| Plain-text query | The first YouTube search result is used. |
+| Plain-text query | Searched on Spotify first when `SPOTIFY_CLIENT_ID` and `SPOTIFY_CLIENT_SECRET` are set; the first match is then played via YouTube like a Spotify link. If Spotify is not configured, finds nothing or fails, the first YouTube search result is used. |
 | Spotify tracks, albums and playlists | Spotify does not allow audio streaming, so the bot reads the artist and title from Spotify and searches YouTube for "artist + title". The match is not always exact. |
 
 Spotify details:
 
 - Single tracks work without any API keys.
 - Albums and playlists require `SPOTIFY_CLIENT_ID` and `SPOTIFY_CLIENT_SECRET`. Create credentials at <https://developer.spotify.com/dashboard>.
+
+Audio quality:
+
+- yt-dlp is asked for an Opus stream first. When the source is Opus (typical for YouTube), it is passed through without re-encoding, so Discord receives the original audio.
+- Other sources (for example SoundCloud) are encoded to Opus at the voice channel's bitrate, limited to 64–256 kbps.
 
 Limits and behavior:
 
@@ -98,7 +105,7 @@ Limits and behavior:
 - A Discord bot token
 - Optional: Spotify API credentials, for albums and playlists
 
-Python dependencies (`requirements.txt`): `discord.py[voice]`, `yt-dlp[default]`, `spotipy`, `aiohttp`, `python-dotenv`.
+Python dependencies (`requirements.txt`): `discord.py[voice]`, `davey` (pinned, see [Troubleshooting](#troubleshooting)), `yt-dlp[default]`, `spotipy`, `aiohttp`, `python-dotenv`.
 
 ## Getting started
 
@@ -146,7 +153,7 @@ The bot reads its configuration from environment variables. For local runs they 
 | Variable | Required | Description |
 |---|---|---|
 | `DISCORD_TOKEN` | Yes | Bot token. |
-| `SPOTIFY_CLIENT_ID`, `SPOTIFY_CLIENT_SECRET` | No | Needed for Spotify albums and playlists. |
+| `SPOTIFY_CLIENT_ID`, `SPOTIFY_CLIENT_SECRET` | No | Needed for Spotify albums and playlists. Also enables Spotify search for plain-text queries. |
 | `DEV_GUILD_ID` | No | Server (guild) ID for instant slash command sync. |
 | `YTDLP_COOKIES` | No | Contents of `cookies.txt` (Netscape format), for when YouTube blocks the server. |
 
@@ -248,6 +255,9 @@ The bot replies "Spotify returned no data (private playlist?)." Private playlist
 
 **The bot does not join the voice channel.**
 Check that it has the Connect and Speak permissions for that channel, and that FFmpeg is installed on the machine (the Docker image already includes it).
+
+**Bot is in the channel but nobody hears it.**
+Discord voice channels use end-to-end encryption (DAVE), which discord.py handles through the `davey` package. With `davey` 0.2.0 the DAVE session is never marked ready after the MLS handshake, so discord.py sends unencrypted audio and clients drop it. `requirements.txt` therefore pins `davey==0.1.7`. If you installed dependencies before this pin was added, run `pip install davey==0.1.7` (or `pip install -r requirements.txt`) and restart the bot.
 
 ## License
 
