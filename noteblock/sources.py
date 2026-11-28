@@ -4,20 +4,27 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import functools
 import html
 import json
 import logging
 import os
 import re
+import shutil
 import tempfile
+import threading
 import time
 from collections.abc import Iterable
 from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
 from urllib.parse import urlparse
 
 import aiohttp
 import yt_dlp
+
+if TYPE_CHECKING:
+    import discord
 
 log = logging.getLogger(__name__)
 
@@ -66,6 +73,48 @@ BOT_USER_AGENT = "Mozilla/5.0 (compatible; Discordbot/2.0; +https://discordapp.c
 
 class SourceError(Exception):
     """A user-facing error while looking up a track."""
+
+
+YOUTUBE_BLOCKED_MESSAGE = (
+    "YouTube is blocking the bot (sign-in check), so YouTube links are skipped for now. "
+    "The YouTube cookies need refreshing."
+)
+YOUTUBE_BLOCK_SECONDS = 10 * 60  # how long YouTube is left alone after a bot check
+_youtube_blocked_until = 0.0  # time.monotonic() value; guarded by _block_lock
+_block_lock = threading.Lock()
+
+
+class YouTubeBlockedError(SourceError):
+    """YouTube asked for a sign-in / bot check: the cookies are missing or no longer valid."""
+
+    def __init__(self, message: str = YOUTUBE_BLOCKED_MESSAGE) -> None:
+        super().__init__(message)
+
+
+def youtube_blocked_until() -> float:
+    """``time.monotonic()`` time until which YouTube is not contacted (in the past if never)."""
+    return _youtube_blocked_until
+
+
+def youtube_blocked() -> bool:
+    """Whether a recent bot check has put YouTube on hold (the circuit breaker is open)."""
+    return time.monotonic() < _youtube_blocked_until
+
+
+def _block_youtube(video_id: str) -> None:
+    """Open the circuit breaker; logs once per block window."""
+    global _youtube_blocked_until
+    with _block_lock:
+        now = time.monotonic()
+        if now < _youtube_blocked_until:
+            return
+        _youtube_blocked_until = now + YOUTUBE_BLOCK_SECONDS
+    log.warning(
+        "YouTube asked for a sign-in (video %s); the cookies need refreshing. "
+        "Not contacting YouTube for %d minutes.",
+        video_id,
+        YOUTUBE_BLOCK_SECONDS // 60,
+    )
 
 
 _COOKIE_HEADER = "# Netscape HTTP Cookie File"
@@ -149,8 +198,26 @@ def load_cookies() -> str | None:
     return _cookie_file()
 
 
-def ytdlp_cli_args() -> list[str]:
-    """Arguments for ``python -m yt_dlp`` that make it stream the best audio track to stdout."""
+def private_cookie_copy(directory: str) -> str | None:
+    """A copy of the cookies inside ``directory``, or None if none are configured.
+
+    yt-dlp writes the cookie jar back on exit and YouTube rotates cookies, so every consumer except
+    the in-process extraction gets its own copy and can never overwrite the shared file.
+    """
+    shared = _cookie_file()
+    if not shared:
+        return None
+    copy = os.path.join(directory, "cookies.txt")
+    shutil.copyfile(shared, copy)
+    return copy
+
+
+def ytdlp_cli_args(cookies: str | None = None) -> list[str]:
+    """Arguments for ``python -m yt_dlp`` that make it stream the best audio track to stdout.
+
+    ``cookies`` is a private cookie file (see :func:`private_cookie_copy`). It is only needed when
+    yt-dlp extracts by itself: ``--load-info-json`` downloads pre-signed stream URLs.
+    """
     args = [
         *("-f", AUDIO_FORMAT),
         *("-o", "-"),
@@ -160,9 +227,22 @@ def ytdlp_cli_args() -> list[str]:
         "--no-playlist",
         *("--source-address", "0.0.0.0"),  # same IPv4 address as the extraction (URLs are IP-bound)
     ]
-    if cookies := _cookie_file():
+    if cookies:
         args += ["--cookies", cookies]
     return args
+
+
+# Every in-process YoutubeDL that uses the shared cookie file loads it on start and saves it on
+# close, so only one may run at a time or they overwrite each other's (rotated) cookies.
+_COOKIE_LOCK = threading.Lock()
+
+
+@contextlib.contextmanager
+def _ydl(opts: dict):
+    """A ``YoutubeDL`` for ``opts``, exclusive while it uses the shared cookie file."""
+    lock = _COOKIE_LOCK if opts.get("cookiefile") else contextlib.nullcontext()
+    with lock, yt_dlp.YoutubeDL(opts) as ydl:
+        yield ydl
 
 
 def _ydl_opts(*, flat: bool, limit: int = MAX_PLAYLIST_TRACKS) -> dict:
@@ -183,19 +263,49 @@ def _ydl_opts(*, flat: bool, limit: int = MAX_PLAYLIST_TRACKS) -> dict:
     return opts
 
 
+BOT_CHECK_RE = re.compile(r"sign in to confirm|not a bot", re.IGNORECASE)
+YOUTUBE_ERROR_ID_RE = re.compile(r"\[youtube[^\]]*\]\s+([\w-]{11}):")
+# yt-dlp appends long how-to-pass-cookies advice (with GitHub links) to some errors.
+ERROR_ADVICE_RE = re.compile(r"\s+(?:Use --cookies|See\s+https?://).*", re.DOTALL)
+MAX_ERROR_LENGTH = 200
+
+
+def _short_error(e: Exception) -> str:
+    """A yt-dlp error message trimmed for chat: no "ERROR: " prefix, advice or links, capped."""
+    msg = ERROR_ADVICE_RE.sub("", str(e).removeprefix("ERROR: ")).strip()
+    return msg if len(msg) <= MAX_ERROR_LENGTH else msg[: MAX_ERROR_LENGTH - 1].rstrip() + "…"
+
+
 async def _extract(query: str, *, flat: bool, limit: int = MAX_PLAYLIST_TRACKS) -> dict:
     def run() -> dict | None:
-        with yt_dlp.YoutubeDL(_ydl_opts(flat=flat, limit=limit)) as ydl:
+        with _ydl(_ydl_opts(flat=flat, limit=limit)) as ydl:
             return ydl.extract_info(query, download=False)
 
+    if youtube_blocked() and is_youtube_query(query):
+        raise YouTubeBlockedError
     try:
         info = await asyncio.to_thread(run)
     except yt_dlp.utils.DownloadError as e:
-        msg = str(e).removeprefix("ERROR: ")
-        raise SourceError(f"Couldn't fetch the track: {msg[:300]}") from e
+        msg = _short_error(e)
+        if BOT_CHECK_RE.search(msg):
+            video = YOUTUBE_ERROR_ID_RE.search(msg)
+            _block_youtube(video.group(1) if video else "?")
+            raise YouTubeBlockedError from e
+        raise SourceError(f"Couldn't fetch the track: {msg}") from e
     if not info:
         raise SourceError("Nothing found.")
     return info
+
+
+def is_youtube_link(text: str) -> bool:
+    """Whether the user's input is a YouTube / YouTube Music URL."""
+    text = text.strip().strip("<>")
+    return bool(re.match(r"https?://", text, re.IGNORECASE)) and _host(text) in YOUTUBE_HOSTS
+
+
+def is_youtube_query(query: str) -> bool:
+    """Whether yt-dlp would have to contact YouTube for this link or search query."""
+    return query.startswith("ytsearch") or is_youtube_link(query)
 
 
 def _int(value) -> int | None:
@@ -209,6 +319,9 @@ def _int(value) -> int | None:
 class Track:
     title: str
     query: str  # URL or "ytsearch1:..." that yt-dlp can resolve
+    # Free-text "artist - title" behind a "ytsearch1:" query: lets resolve() search SoundCloud
+    # instead when YouTube is blocked.
+    search_terms: str | None = None
     duration: int | None = None
     webpage_url: str | None = None
     thumbnail: str | None = None
@@ -219,6 +332,10 @@ class Track:
     acodec: str | None = None  # audio codec of the resolved format, e.g. "opus"
     abr: float | None = None  # its average bitrate in kbps, if known
     resolved_at: float = 0.0
+    # yt-dlp info of the resolved video (JSON-safe): lets the download skip a second extraction.
+    info: dict | None = field(default=None, repr=False)
+    # "Loading…" reply that becomes the "Now playing" message once playback starts.
+    status_message: discord.WebhookMessage | None = field(default=None, repr=False)
 
     def apply_info(self, info: dict) -> None:
         self.stream_url = info.get("url")
@@ -230,21 +347,39 @@ class Track:
         self.duration = _int(info.get("duration")) or self.duration
         self.webpage_url = self.webpage_url or info.get("webpage_url")
         self.thumbnail = info.get("thumbnail") or self.thumbnail
+        self.info = yt_dlp.YoutubeDL.sanitize_info(info)  # JSON-safe, for ``--load-info-json``
         self.resolved_at = time.monotonic()
 
     async def resolve(self) -> None:
         """Make sure ``stream_url`` is fresh (stream URLs expire)."""
         if self.stream_url and time.monotonic() - self.resolved_at < STREAM_URL_TTL:
             return
+        self.apply_info(await self._lookup())
+        if not self.stream_url:
+            raise SourceError(f"“{self.title}” has no audio stream.")
+
+    async def _lookup(self) -> dict:
+        if self.search_terms and self.query.startswith("ytsearch"):
+            if not youtube_blocked():
+                try:
+                    return await self._extract_first()
+                except YouTubeBlockedError:
+                    pass
+            log.info("YouTube is blocked; searching SoundCloud for %r", self.search_terms)
+            info = await _soundcloud_fallback(self.search_terms, self.duration, self.title)
+            # Keep webpage_url (e.g. the Spotify link); later resolves go straight to the track.
+            self.query = info.get("webpage_url") or self.query
+            return info
+        return await self._extract_first()
+
+    async def _extract_first(self) -> dict:
         info = await _extract(self.query, flat=False)
         if "entries" in info:
             entries = [e for e in info["entries"] if e]
             if not entries:
                 raise SourceError(f"Couldn't find audio for “{self.title}”.")
             info = entries[0]
-        self.apply_info(info)
-        if not self.stream_url:
-            raise SourceError(f"“{self.title}” has no audio stream.")
+        return info
 
 
 class TrackList(list[Track]):
@@ -259,6 +394,43 @@ class TrackList(list[Track]):
 
 
 # --------------------------------------------------------------------------- YouTube / SoundCloud
+
+SOUNDCLOUD_CANDIDATES = 5  # search results considered by the fallback
+SOUNDCLOUD_MIN_DURATION = 35  # seconds; SoundCloud Go+ tracks are served as 30 s previews
+SOUNDCLOUD_DURATION_TOLERANCE = 15  # seconds either way from the duration the metadata claims
+
+
+def _plausible_duration(duration, expected: int | None) -> bool:
+    """Whether a SoundCloud result of ``duration`` s could be the track (unknown passes)."""
+    if duration is None:
+        return True
+    if duration <= SOUNDCLOUD_MIN_DURATION:
+        return False
+    return expected is None or abs(duration - expected) <= SOUNDCLOUD_DURATION_TOLERANCE
+
+
+async def _soundcloud_fallback(terms: str, duration: int | None, title: str) -> dict:
+    """yt-dlp info of the SoundCloud track that best matches ``terms``, for when YouTube is out.
+
+    Takes the first search result of about the expected ``duration`` that isn't a preview snippet.
+    """
+    found = await _extract(
+        f"scsearch{SOUNDCLOUD_CANDIDATES}:{terms}", flat=True, limit=SOUNDCLOUD_CANDIDATES
+    )
+    for entry in found.get("entries") or []:
+        link = entry and (entry.get("url") or entry.get("webpage_url"))
+        if not link or not _plausible_duration(entry.get("duration"), duration):
+            continue
+        try:
+            info = await _extract(link, flat=False)
+        except SourceError:
+            continue
+        if "preview" in str(info.get("format_id")) or not _plausible_duration(
+            info.get("duration"), duration
+        ):
+            continue
+        return info
+    raise SourceError(f"Couldn't find “{title}” on SoundCloud (YouTube is unavailable).")
 
 
 def _flat_tracks(entries: Iterable[dict | None]) -> list[Track]:
@@ -305,6 +477,19 @@ async def _search_youtube(text: str) -> list[Track]:
     return [track]
 
 
+async def _search_text(text: str) -> list[Track]:
+    """The first YouTube result for ``text``; SoundCloud's if YouTube is blocked."""
+    if not youtube_blocked():
+        try:
+            return await _search_youtube(text)
+        except YouTubeBlockedError:
+            pass
+    info = await _soundcloud_fallback(text, None, text)
+    track = Track(title=info.get("title") or text, query=info.get("webpage_url") or text)
+    track.apply_info(info)
+    return [track]
+
+
 def _soundcloud_user(url: str) -> str | None:
     """The user slug if ``url`` is a SoundCloud artist page, else None."""
     parsed = urlparse(url)
@@ -321,7 +506,7 @@ def _soundcloud_popular(user: str) -> tuple[str, list[dict]]:
     (including the web client_id it keeps up to date). It touches private yt-dlp members, so the
     caller falls back to the plain track list if it breaks.
     """
-    with yt_dlp.YoutubeDL(_ydl_opts(flat=True)) as ydl:
+    with _ydl(_ydl_opts(flat=True)) as ydl:
         ie = ydl.get_info_extractor("SoundcloudUser")
         ie.set_downloader(ydl)
         ie.initialize()
@@ -479,6 +664,7 @@ class SpotifyResolver:
         return Track(
             title=f"{artist} — {name}" if artist else name,
             query=f"ytsearch1:{artist} - {name} audio",
+            search_terms=f"{artist} - {name}" if artist else name,
             duration=duration,
             webpage_url=link,
         )
@@ -702,7 +888,7 @@ async def resolve(
 
     if not re.match(r"https?://", query, re.IGNORECASE):
         track = await spotify.search_track(query)
-        return TrackList([track] if track else await _search_youtube(query))
+        return TrackList([track] if track else await _search_text(query))
 
     host = _host(query)
     if host in SPOTIFY_HOSTS:

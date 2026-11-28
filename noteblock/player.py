@@ -3,16 +3,27 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
+import os
+import queue
 import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 from typing import TYPE_CHECKING
 
 import discord
 
-from .sources import SourceError, Track, ytdlp_cli_args
+from .sources import (
+    SourceError,
+    Track,
+    YouTubeBlockedError,
+    private_cookie_copy,
+    youtube_blocked_until,
+    ytdlp_cli_args,
+)
 
 if TYPE_CHECKING:
     from .bot import NoteBlock
@@ -22,6 +33,12 @@ log = logging.getLogger(__name__)
 IDLE_TIMEOUT = 5 * 60  # leave the voice channel after this many seconds with an empty queue
 EMBED_COLOR = 0x8B5A3C  # note block brown
 MIN_BITRATE, MAX_BITRATE = 64, 256  # kbps bounds for re-encoding to the voice channel's bitrate
+# discord.py's player thread starts its 20 ms clock at the first read(). If the first packets
+# arrive late it sends a burst to catch up and clients drop the start of the track, so collect
+# about a second of audio before playing and keep a read-ahead buffer filled afterwards.
+PREBUFFER_PACKETS = 50  # ~1 s of 20 ms Opus packets
+READAHEAD_PACKETS = 100  # ~2 s; the most the reader thread runs ahead of the player
+PREBUFFER_TIMEOUT = 20  # seconds to wait for the pre-buffer before playing what has arrived
 
 
 class YTDLPAudio(discord.FFmpegOpusAudio):
@@ -30,17 +47,29 @@ class YTDLPAudio(discord.FFmpegOpusAudio):
     YouTube rejects stream URLs fetched by anything but yt-dlp, so yt-dlp does the downloading.
     ``cleanup()`` also reaps the yt-dlp process so skipping/stopping never leaves orphans.
 
+    With ``info`` (the info dict yt-dlp already extracted) yt-dlp downloads straight from it
+    instead of extracting ``page_url`` a second time.
+
     With ``copy`` (the source is already Opus) FFmpeg only remuxes the stream into Ogg, which
     avoids a lossy second encode; otherwise it encodes to Opus at ``bitrate`` kbps.
+
+    Call :meth:`prebuffer` before handing the source to the voice client.
     """
 
-    def __init__(self, page_url: str, *, copy: bool, bitrate: int) -> None:
+    def __init__(
+        self, page_url: str, *, info: dict | None = None, copy: bool, bitrate: int
+    ) -> None:
+        self._closing = threading.Event()
+        self._packets = 0  # non-empty packets read ahead so far
+        self._ready = threading.Event()  # pre-buffer filled (or the stream ended)
+        self._buffer: queue.Queue[bytes] = queue.Queue(READAHEAD_PACKETS)
+        self._reader: threading.Thread | None = None
         # With "-o -" yt-dlp still writes fragment files (DASH/HLS) into its working directory,
         # so give every process its own scratch directory and delete it on cleanup.
         self._workdir: str | None = tempfile.mkdtemp(prefix="noteblock-")
         self._ytdlp: subprocess.Popen | None = None
         try:
-            self._ytdlp = self._spawn(page_url)
+            self._ytdlp = self._spawn(page_url, info)
             super().__init__(
                 self._ytdlp.stdout,
                 pipe=True,
@@ -53,15 +82,76 @@ class YTDLPAudio(discord.FFmpegOpusAudio):
             self._stop_ytdlp()
             raise
 
-    def _spawn(self, page_url: str) -> subprocess.Popen:
+    def _spawn(self, page_url: str, info: dict | None) -> subprocess.Popen:
+        target = [page_url]
+        cookies = None
+        if info is not None:
+            info_file = os.path.join(self._workdir, "info.json")
+            try:
+                with open(info_file, "w", encoding="utf-8") as f:
+                    json.dump(info, f)
+                target = ["--load-info-json", info_file]  # pre-signed URLs: no cookies needed
+            except (OSError, TypeError, ValueError) as e:
+                log.warning("Couldn't write the info file (%s); letting yt-dlp extract again", e)
+        if target == [page_url]:
+            cookies = private_cookie_copy(self._workdir)  # never the shared file (see its docs)
         return subprocess.Popen(
-            [sys.executable, "-m", "yt_dlp", *ytdlp_cli_args(), page_url],
+            [sys.executable, "-m", "yt_dlp", *ytdlp_cli_args(cookies), *target],
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,  # never PIPE it undrained: a full pipe would stall yt-dlp
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             cwd=self._workdir,
         )
+
+    def prebuffer(self) -> bool:
+        """Block until about a second of audio is buffered; False if the stream gave nothing.
+
+        Starts a thread that keeps reading packets ahead of the player. Run it off the event loop.
+        """
+        if self._reader is None:
+            self._reader = threading.Thread(
+                target=self._read_ahead, daemon=True, name=f"noteblock-readahead:{id(self):#x}"
+            )
+            self._reader.start()
+        self._ready.wait(PREBUFFER_TIMEOUT)
+        return self._packets > 0
+
+    def _put(self, data: bytes) -> bool:
+        while not self._closing.is_set():
+            try:
+                self._buffer.put(data, timeout=0.2)
+                return True
+            except queue.Full:
+                continue
+        return False
+
+    def _read_ahead(self) -> None:
+        try:
+            while not self._closing.is_set():
+                data = super().read()
+                self._packets += bool(data)
+                if not self._put(data) or not data:  # b"" (end of stream) is queued as well
+                    return
+                if self._buffer.qsize() >= PREBUFFER_PACKETS:
+                    self._ready.set()
+        except Exception as e:  # e.g. the pipe broke while reading
+            log.warning("Audio read-ahead failed: %s", e)
+            if self._current_error is None:
+                self._current_error = e
+            self._put(b"")
+        finally:
+            self._ready.set()
+
+    def read(self) -> bytes:
+        if self._reader is None:
+            return super().read()
+        while True:
+            try:
+                return self._buffer.get(timeout=0.5)
+            except queue.Empty:
+                if self._closing.is_set() or (not self._reader.is_alive() and self._buffer.empty()):
+                    return b""
 
     def _stop_ytdlp(self) -> None:
         proc, self._ytdlp = getattr(self, "_ytdlp", None), None
@@ -93,8 +183,12 @@ class YTDLPAudio(discord.FFmpegOpusAudio):
             shutil.rmtree(workdir, ignore_errors=True)
 
     def cleanup(self) -> None:
-        super().cleanup()
+        self._closing.set()
+        super().cleanup()  # kills FFmpeg, which ends the read-ahead thread's pipe read
         self._stop_ytdlp()
+        reader = getattr(self, "_reader", None)
+        if reader is not None and reader is not threading.current_thread():
+            reader.join(timeout=2)
 
 
 def fmt_duration(seconds: int | None) -> str:
@@ -103,6 +197,10 @@ def fmt_duration(seconds: int | None) -> str:
     m, s = divmod(int(seconds), 60)
     h, m = divmod(m, 60)
     return f"{h}:{m:02}:{s:02}" if h else f"{m}:{s:02}"
+
+
+def loading_text(track: Track) -> str:
+    return f"⏳ Loading **{discord.utils.escape_markdown(track.title)}**…"
 
 
 def track_link(track: Track) -> str:
@@ -121,6 +219,7 @@ class GuildPlayer:
         self.current: Track | None = None
         self._next = asyncio.Event()
         self._closed = False
+        self._blocked_notice = 0.0  # youtube_blocked_until() value the channel was told about
         self.task = asyncio.create_task(self._loop(), name=f"player-{guild.id}")
 
     @property
@@ -132,7 +231,7 @@ class GuildPlayer:
 
     async def _say(self, content: str | None = None, *, embed: discord.Embed | None = None):
         try:
-            await self.channel.send(content, embed=embed)
+            await self.channel.send(content, embed=embed, suppress_embeds=embed is None)
         except discord.HTTPException:
             log.warning("Can't send messages in %s", self.channel)
 
@@ -149,11 +248,38 @@ class GuildPlayer:
             removed += 1
         return removed
 
+    async def _set_status(self, track: Track, content: str) -> None:
+        """Show ``content`` in the track's "Loading…" reply, if it has one (best effort)."""
+        message = track.status_message
+        if message is None or message.content == content:
+            return
+        try:
+            track.status_message = await message.edit(content=content)
+        except discord.HTTPException as e:  # deleted, or the interaction token expired
+            log.info("Can't edit the status message: %s", e)
+            track.status_message = None
+
+    async def _announce(
+        self, track: Track, content: str | None, embed: discord.Embed | None
+    ) -> None:
+        """Replace the track's "Loading…" reply with ``content``/``embed``, else send them."""
+        message, track.status_message = track.status_message, None
+        if message is not None:
+            try:
+                await message.edit(content=content, embed=embed)
+                return
+            except discord.HTTPException as e:  # deleted, or the interaction token expired
+                log.info("Can't edit the status message: %s", e)
+        await self._say(content, embed=embed)
+
     @staticmethod
     def _source(track: Track, vc: discord.VoiceClient) -> YTDLPAudio:
         bitrate = min(max(vc.channel.bitrate // 1000, MIN_BITRATE), MAX_BITRATE)
         return YTDLPAudio(
-            track.source_url or track.query, copy=track.acodec == "opus", bitrate=bitrate
+            track.source_url or track.query,
+            info=track.info,
+            copy=track.acodec == "opus",
+            bitrate=bitrate,
         )
 
     async def _loop(self) -> None:
@@ -173,14 +299,35 @@ class GuildPlayer:
                 return
 
             try:
+                await self._set_status(track, loading_text(track))
                 await track.resolve()
                 source = self._source(track, vc)
+            except YouTubeBlockedError as e:
+                # A direct YouTube link while YouTube is on hold. Tell the channel once per block
+                # window; the other queued YouTube tracks are skipped silently.
+                until = youtube_blocked_until()
+                if track.status_message or until != self._blocked_notice:
+                    self._blocked_notice = until
+                    await self._announce(track, f"⚠️ {e}", None)
+                continue
             except SourceError as e:
-                await self._say(f"⚠️ {e} Skipping.")
+                await self._announce(track, f"⚠️ {e} Skipping.", None)
                 continue
             except Exception:
                 log.exception("Failed to prepare %s", track.query)
-                await self._say(f"⚠️ Couldn't play “{track.title}”. Skipping.")
+                await self._announce(track, f"⚠️ Couldn't play “{track.title}”. Skipping.", None)
+                continue
+
+            try:
+                # Fill the buffer first so the first packets aren't late (see PREBUFFER_PACKETS).
+                ready = await asyncio.to_thread(source.prebuffer)
+            except BaseException:
+                source.cleanup()
+                raise
+            if not ready:
+                source.cleanup()
+                log.error("No audio arrived for %s", track.query)
+                await self._announce(track, f"⚠️ Couldn't play “{track.title}”. Skipping.", None)
                 continue
 
             self.current = track
@@ -188,10 +335,13 @@ class GuildPlayer:
                 vc.play(source, after=self._after)
             except discord.ClientException as e:
                 log.error("vc.play failed: %s", e)
+                source.cleanup()
                 self.current = None
+                if track.status_message:
+                    await self._announce(track, f"⚠️ Couldn't play “{track.title}”. Skipping.", None)
                 continue
 
-            await self._say(embed=self.now_playing_embed())
+            await self._announce(track, None, self.now_playing_embed())
             await self._next.wait()
             self.current = None
 

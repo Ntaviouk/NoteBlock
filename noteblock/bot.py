@@ -15,7 +15,7 @@ from discord.ext import commands
 from dotenv import load_dotenv
 
 from . import sources
-from .player import EMBED_COLOR, GuildPlayer, fmt_duration, track_link
+from .player import EMBED_COLOR, GuildPlayer, fmt_duration, loading_text, track_link
 
 log = logging.getLogger("noteblock")
 
@@ -123,12 +123,18 @@ class Music(commands.Cog):
             )
             return
 
+        if sources.youtube_blocked() and sources.is_youtube_link(query):
+            await interaction.response.send_message(
+                f"⚠️ {sources.YOUTUBE_BLOCKED_MESSAGE}", ephemeral=True
+            )
+            return
+
         await interaction.response.defer(thinking=True)
 
         try:
             tracks = await sources.resolve(query, self.bot.spotify, self.bot.http_session)
         except sources.SourceError as e:
-            await interaction.followup.send(f"❌ {e}")
+            await interaction.followup.send(f"❌ {e}", suppress_embeds=True)
             return
         except Exception:
             log.exception("Failed to resolve %r", query)
@@ -151,7 +157,6 @@ class Music(commands.Cog):
         was_idle = player.current is None and player.queue.empty()
         for t in tracks:
             t.requester = member.mention
-            player.add(t)
 
         if tracks.artist:
             artist = discord.utils.escape_markdown(tracks.artist)
@@ -160,10 +165,23 @@ class Music(commands.Cog):
         elif len(tracks) > 1:
             msg = f"📜 Added **{len(tracks)}** tracks to the queue."
         elif was_idle:
-            msg = f"▶️ Starting {track_link(tracks[0])}"
+            # The player edits this reply into the "Now playing" message once the track starts.
+            # Send it before queueing so the player can't pick the track up without it.
+            msg = None
+            try:
+                tracks[0].status_message = await interaction.followup.send(
+                    loading_text(tracks[0]), wait=True
+                )
+            except discord.HTTPException as e:
+                log.warning("Couldn't send the loading message: %s", e)
+                msg = f"▶️ Starting {track_link(tracks[0])}"
         else:
-            msg = f"➕ Queued: {track_link(tracks[0])} (position {player.queue.qsize()})"
-        await interaction.followup.send(msg, suppress_embeds=True)
+            msg = f"➕ Queued: {track_link(tracks[0])} (position {player.queue.qsize() + 1})"
+
+        for t in tracks:
+            player.add(t)
+        if msg:
+            await interaction.followup.send(msg, suppress_embeds=True)
 
     @app_commands.command(name="skip", description="Skip the current track")
     @app_commands.guild_only()
