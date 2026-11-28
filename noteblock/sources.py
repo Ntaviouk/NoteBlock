@@ -10,6 +10,7 @@ import os
 import re
 import tempfile
 import time
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from urllib.parse import urlparse
 
@@ -19,6 +20,7 @@ import yt_dlp
 log = logging.getLogger(__name__)
 
 MAX_PLAYLIST_TRACKS = 100
+ARTIST_TOP_TRACKS = 10  # tracks queued for an artist link (Spotify artist, SoundCloud user, ...)
 STREAM_URL_TTL = 5 * 60  # seconds a resolved stream URL is trusted before re-extracting
 # Prefer Opus so the player can remux it as-is instead of re-encoding. Shared by the extraction
 # (Track.resolve) and the yt-dlp download process so both pick the same format.
@@ -29,7 +31,18 @@ SOUNDCLOUD_HOSTS = {"soundcloud.com", "m.soundcloud.com", "on.soundcloud.com"}
 SPOTIFY_HOSTS = {"open.spotify.com", "spotify.link"}
 
 SPOTIFY_RE = re.compile(
-    r"open\.spotify\.com/(?:intl-[\w-]+/)?(track|album|playlist)/([A-Za-z0-9]+)"
+    r"open\.spotify\.com/(?:intl-[\w-]+/)?(track|album|playlist|artist)/([A-Za-z0-9]+)"
+)
+# soundcloud.com/{user}, /{user}/tracks and /{user}/popular-tracks are artist pages; track pages
+# (/{user}/{track}) and sets (/{user}/sets/...) have other shapes. Reserved names are site pages.
+SOUNDCLOUD_USER_RE = re.compile(r"^/([^/]+)(?:/(?:tracks|popular-tracks))?/?$")
+SOUNDCLOUD_RESERVED = {
+    *("discover", "search", "charts", "you", "stations", "feed", "upload", "pages", "tags"),
+    *("settings", "messages", "notifications", "people"),
+}
+# youtube.com/@handle, /channel/UC..., /c/name or /user/name, optionally with /videos or /featured.
+YOUTUBE_CHANNEL_RE = re.compile(
+    r"^(/(?:@[^/]+|channel/[^/]+|c/[^/]+|user/[^/]+))(?:/(?:videos|featured))?/?$"
 )
 META_TAG_RE = re.compile(r"<meta\s+([^>]*?)/?>", re.IGNORECASE)
 META_ATTR_RE = re.compile(r"""([\w:-]+)\s*=\s*(?:"([^"]*)"|'([^']*)')""")
@@ -81,7 +94,7 @@ def ytdlp_cli_args() -> list[str]:
     return args
 
 
-def _ydl_opts(*, flat: bool) -> dict:
+def _ydl_opts(*, flat: bool, limit: int = MAX_PLAYLIST_TRACKS) -> dict:
     opts = {
         "format": AUDIO_FORMAT,
         "quiet": True,
@@ -93,15 +106,15 @@ def _ydl_opts(*, flat: bool) -> dict:
     }
     if flat:
         opts["extract_flat"] = "in_playlist"
-        opts["playlistend"] = MAX_PLAYLIST_TRACKS
+        opts["playlistend"] = limit
     if _COOKIE_FILE:
         opts["cookiefile"] = _COOKIE_FILE
     return opts
 
 
-async def _extract(query: str, *, flat: bool) -> dict:
+async def _extract(query: str, *, flat: bool, limit: int = MAX_PLAYLIST_TRACKS) -> dict:
     def run() -> dict | None:
-        with yt_dlp.YoutubeDL(_ydl_opts(flat=flat)) as ydl:
+        with yt_dlp.YoutubeDL(_ydl_opts(flat=flat, limit=limit)) as ydl:
             return ydl.extract_info(query, download=False)
 
     try:
@@ -163,28 +176,44 @@ class Track:
             raise SourceError(f"“{self.title}” has no audio stream.")
 
 
+class TrackList(list[Track]):
+    """Result of :func:`resolve`; ``artist`` is set when the link was an artist page."""
+
+    def __init__(
+        self, tracks: Iterable[Track] = (), *, artist: str | None = None, latest: bool = False
+    ) -> None:
+        super().__init__(tracks)
+        self.artist = artist
+        self.latest = latest  # the artist's newest tracks rather than the most popular ones
+
+
 # --------------------------------------------------------------------------- YouTube / SoundCloud
+
+
+def _flat_tracks(entries: Iterable[dict | None]) -> list[Track]:
+    tracks = []
+    for e in entries:
+        if not e:
+            continue
+        link = e.get("webpage_url") or e.get("url")
+        if not link:
+            continue
+        tracks.append(
+            Track(
+                title=e.get("title") or link,
+                query=link,
+                duration=_int(e.get("duration")),
+                webpage_url=link,
+                thumbnail=e.get("thumbnail"),
+            )
+        )
+    return tracks
 
 
 async def _resolve_ytdlp(url: str) -> list[Track]:
     info = await _extract(url, flat=True)
     if "entries" in info:
-        tracks = []
-        for e in info["entries"]:
-            if not e:
-                continue
-            link = e.get("webpage_url") or e.get("url")
-            if not link:
-                continue
-            tracks.append(
-                Track(
-                    title=e.get("title") or link,
-                    query=link,
-                    duration=_int(e.get("duration")),
-                    webpage_url=link,
-                    thumbnail=e.get("thumbnail"),
-                )
-            )
+        tracks = _flat_tracks(info["entries"])
         if not tracks:
             raise SourceError("The playlist is empty or unavailable.")
         return tracks
@@ -205,6 +234,109 @@ async def _search_youtube(text: str) -> list[Track]:
     return [track]
 
 
+def _soundcloud_user(url: str) -> str | None:
+    """The user slug if ``url`` is a SoundCloud artist page, else None."""
+    parsed = urlparse(url)
+    if _host(url) not in {"soundcloud.com", "m.soundcloud.com"}:  # not on.soundcloud.com
+        return None
+    m = SOUNDCLOUD_USER_RE.match(parsed.path)
+    return m.group(1) if m and m.group(1).lower() not in SOUNDCLOUD_RESERVED else None
+
+
+def _soundcloud_popular(user: str) -> tuple[str, list[dict]]:
+    """The artist's "Popular tracks" from SoundCloud's API as (name, flat yt-dlp style entries).
+
+    yt-dlp has no extractor for that list, so this borrows the client of its user extractor
+    (including the web client_id it keeps up to date). It touches private yt-dlp members, so the
+    caller falls back to the plain track list if it breaks.
+    """
+    with yt_dlp.YoutubeDL(_ydl_opts(flat=True)) as ydl:
+        ie = ydl.get_info_extractor("SoundcloudUser")
+        ie.set_downloader(ydl)
+        ie.initialize()
+        profile = ie._call_api(
+            ie._resolv_url(f"{ie._BASE_URL}{user}"),
+            user,
+            "Downloading user info",
+            headers=ie._HEADERS,
+        )
+        top = ie._call_api(
+            f"{ie._API_V2_BASE}users/{profile['id']}/toptracks",
+            user,
+            "Downloading popular tracks",
+            query={"limit": ARTIST_TOP_TRACKS},
+            headers=ie._HEADERS,
+        )
+    entries = [
+        {
+            "title": t.get("title"),
+            "webpage_url": t.get("permalink_url"),
+            "duration": (_int(t.get("duration")) or 0) // 1000 or None,
+            "thumbnail": t.get("artwork_url"),
+        }
+        for t in top.get("collection", [])
+        if isinstance(t, dict)
+    ]
+    return profile.get("username") or user, entries
+
+
+async def _resolve_soundcloud_artist(user: str) -> TrackList:
+    """The artist's popular tracks, or their newest uploads if that list can't be fetched."""
+    try:
+        name, entries = await asyncio.to_thread(_soundcloud_popular, user)
+        tracks = _flat_tracks(entries)[:ARTIST_TOP_TRACKS]
+        if tracks:
+            return TrackList(tracks, artist=name)
+    except Exception as e:  # yt-dlp internals or the API may change
+        log.warning("SoundCloud popular tracks failed for %s: %s", user, e)
+
+    info = await _extract(
+        f"https://soundcloud.com/{user}/tracks", flat=True, limit=ARTIST_TOP_TRACKS
+    )
+    tracks = _flat_tracks(info.get("entries") or [])
+    if not tracks:
+        raise SourceError("This SoundCloud artist has no tracks.")
+    name = re.sub(r"\s*\(\w+\)$", "", info.get("title") or "") or user  # "Name (Tracks)"
+    return TrackList(tracks, artist=name, latest=True)
+
+
+def _youtube_channel_videos(url: str) -> str | None:
+    """The ``/videos`` tab URL if ``url`` is a YouTube channel page, else None."""
+    if _host(url) not in {"youtube.com", "m.youtube.com"}:
+        return None
+    m = YOUTUBE_CHANNEL_RE.match(urlparse(url).path)
+    return f"https://www.youtube.com{m.group(1)}/videos" if m else None
+
+
+async def _resolve_youtube_channel(videos_url: str) -> TrackList:
+    """The channel's most popular videos (its "Popular videos" playlist), else the latest ones.
+
+    yt-dlp ignores the ``?sort=p`` option of the Videos tab, so the popular list is taken from
+    the auto-generated playlist ``UULP`` + the channel ID without its ``UC`` prefix.
+    """
+    info = await _extract(videos_url, flat=True, limit=ARTIST_TOP_TRACKS)
+    entries = info.get("entries") or []
+    latest = True
+    channel_id = str(info.get("channel_id") or "")
+    if channel_id.startswith("UC"):
+        try:
+            popular = await _extract(
+                f"https://www.youtube.com/playlist?list=UULP{channel_id[2:]}",
+                flat=True,
+                limit=ARTIST_TOP_TRACKS,
+            )
+        except SourceError as e:
+            log.warning("YouTube popular videos failed for %s: %s", channel_id, e)
+        else:
+            if popular.get("entries"):
+                entries, latest = popular["entries"], False
+    tracks = _flat_tracks(entries)[:ARTIST_TOP_TRACKS]
+    if not tracks:
+        raise SourceError("This YouTube channel has no videos.")
+    name = info.get("channel") or info.get("uploader") or info.get("title") or videos_url
+    return TrackList(tracks, artist=name, latest=latest)
+
+
 # --------------------------------------------------------------------------- Spotify
 
 
@@ -222,17 +354,21 @@ class SpotifyResolver:
                 requests_timeout=10,
             )
 
-    async def resolve(self, url: str, session: aiohttp.ClientSession) -> list[Track]:
+    async def resolve(self, url: str, session: aiohttp.ClientSession) -> TrackList:
         if urlparse(url).hostname == "spotify.link":
             async with session.get(url, headers={"User-Agent": USER_AGENT}) as resp:
                 url = str(resp.url)
 
         m = SPOTIFY_RE.search(url)
         if not m:
-            raise SourceError("Only Spotify track, album and playlist links are supported.")
+            raise SourceError("Only Spotify track, album, playlist and artist links are supported.")
         kind, sid = m.groups()
 
-        if self.sp is not None:
+        artist: str | None = None
+        limit = ARTIST_TOP_TRACKS if kind == "artist" else MAX_PLAYLIST_TRACKS
+        if kind == "artist":
+            artist, items = await self._resolve_artist(sid, session)
+        elif self.sp is not None:
             try:
                 items = await asyncio.to_thread(self._fetch_api, kind, sid)
             except Exception as e:  # spotipy raises several exception types
@@ -246,10 +382,26 @@ class SpotifyResolver:
                 "SPOTIFY_CLIENT_SECRET in the bot's settings."
             )
 
-        tracks = [self._make_track(*item) for item in items[:MAX_PLAYLIST_TRACKS]]
+        tracks = [self._make_track(*item) for item in items[:limit]]
         if not tracks:
             raise SourceError("This Spotify link has no tracks.")
-        return tracks
+        return TrackList(tracks, artist=artist)
+
+    async def _resolve_artist(self, sid: str, session: aiohttp.ClientSession):
+        """(name, top tracks): embed page first (the real top tracks), then the API."""
+        found = await self._scrape_artist(sid, session)
+        if found:
+            return found
+        if self.sp is None:
+            raise SourceError(
+                "Spotify artist links need SPOTIFY_CLIENT_ID and SPOTIFY_CLIENT_SECRET "
+                "in the bot's settings."
+            )
+        try:  # top-tracks endpoint, then search (see _fetch_artist_api)
+            return await asyncio.to_thread(self._fetch_artist_api, sid)
+        except Exception as e:  # spotipy raises several exception types
+            log.warning("Spotify API error: %s", e)
+            raise SourceError("Spotify returned no data for this artist.") from e
 
     @staticmethod
     def _make_track(artist: str, name: str, duration: int | None, link: str | None) -> Track:
@@ -307,6 +459,38 @@ class SpotifyResolver:
 
         return [item for t in raw if (item := self._api_item(t))]
 
+    def _fetch_artist_api(
+        self, sid: str
+    ) -> tuple[str, list[tuple[str, str, int | None, str | None]]]:
+        """(artist name, their top tracks)."""
+        sp = self.sp
+        name = sp.artist(sid)["name"]
+        try:
+            raw = sp.artist_top_tracks(sid, country="US")["tracks"]
+        except Exception as e:  # restricted for development-mode apps since 2025
+            log.info("Spotify top-tracks endpoint unavailable (%s), using search", e)
+            raw = self._search_artist_tracks(sid, name)
+        return name, [item for t in raw if (item := self._api_item(t))]
+
+    def _search_artist_tracks(self, sid: str, name: str) -> list[dict]:
+        """The artist's tracks from the search results (most relevant first)."""
+        query = f'artist:"{name.replace(chr(34), "")}"'
+        found: list[dict] = []
+        seen: set[str] = set()
+        # Development-mode apps get at most 10 results per page, often fewer after filtering.
+        for offset in range(0, 50, 10):
+            page = self.sp.search(q=query, type="track", limit=10, offset=offset)["tracks"]["items"]
+            for t in page:
+                if not t or sid not in {a.get("id") for a in t.get("artists", [])}:
+                    continue
+                key = str(t.get("name", "")).casefold()
+                if key not in seen:
+                    seen.add(key)
+                    found.append(t)
+            if len(found) >= ARTIST_TOP_TRACKS or not page:
+                break
+        return found[:ARTIST_TOP_TRACKS]
+
     @staticmethod
     async def _fetch_page(session: aiohttp.ClientSession, url: str, user_agent: str) -> str | None:
         try:
@@ -319,8 +503,8 @@ class SpotifyResolver:
             return None
 
     @staticmethod
-    def _parse_embed(page: str) -> tuple[str, str, int | None] | None:
-        """The embed page carries the track as JSON in __NEXT_DATA__."""
+    def _embed_entity(page: str) -> dict | None:
+        """The embed page carries its track/artist as JSON in __NEXT_DATA__."""
         m = NEXT_DATA_RE.search(page)
         if not m:
             return None
@@ -329,7 +513,12 @@ class SpotifyResolver:
             entity = data["props"]["pageProps"]["state"]["data"]["entity"]
         except (ValueError, KeyError, TypeError):
             return None
-        if not isinstance(entity, dict):
+        return entity if isinstance(entity, dict) else None
+
+    @staticmethod
+    def _parse_embed(page: str) -> tuple[str, str, int | None] | None:
+        entity = SpotifyResolver._embed_entity(page)
+        if entity is None:
             return None
         name = str(entity.get("name") or entity.get("title") or "").strip()
         if not name:
@@ -390,6 +579,40 @@ class SpotifyResolver:
         artist, name, duration = found
         return artist, name, duration, url
 
+    @staticmethod
+    def _parse_artist_embed(page: str):
+        """(artist name, top tracks) from an artist embed page, whose ``trackList`` has them."""
+        entity = SpotifyResolver._embed_entity(page)
+        listed = entity.get("trackList") if entity else None
+        name = str(entity.get("name") or entity.get("title") or "").strip() if entity else ""
+        if not name or not isinstance(listed, list):
+            return None
+        items = []
+        for t in listed:
+            title = str(t.get("title") or "").strip() if isinstance(t, dict) else ""
+            if not title or t.get("entityType", "track") != "track":
+                continue
+            track_id = str(t.get("uri") or "").rpartition(":")[2]
+            duration_ms = _int(t.get("duration"))
+            items.append(
+                (
+                    str(t.get("subtitle") or "").replace("\xa0", " ").strip(),  # "A,\xa0B"
+                    title,
+                    duration_ms // 1000 if duration_ms else None,
+                    f"https://open.spotify.com/track/{track_id}" if track_id else None,
+                )
+            )
+        return name, items
+
+    @staticmethod
+    async def _scrape_artist(sid: str, session: aiohttp.ClientSession):
+        """Fallback without API keys: the artist embed page lists their top tracks."""
+        page = await SpotifyResolver._fetch_page(
+            session, f"https://open.spotify.com/embed/artist/{sid}", USER_AGENT
+        )
+        found = SpotifyResolver._parse_artist_embed(page) if page else None
+        return found if found and found[1] else None
+
 
 # --------------------------------------------------------------------------- entry point
 
@@ -401,18 +624,22 @@ def _host(url: str) -> str:
 
 async def resolve(
     query: str, spotify: SpotifyResolver, session: aiohttp.ClientSession
-) -> list[Track]:
+) -> TrackList:
     query = query.strip().strip("<>")
     if not query:
         raise SourceError("Empty query.")
 
     if not re.match(r"https?://", query, re.IGNORECASE):
         track = await spotify.search_track(query)
-        return [track] if track else await _search_youtube(query)
+        return TrackList([track] if track else await _search_youtube(query))
 
     host = _host(query)
     if host in SPOTIFY_HOSTS:
         return await spotify.resolve(query, session)
+    if user := _soundcloud_user(query):
+        return await _resolve_soundcloud_artist(user)
+    if channel := _youtube_channel_videos(query):
+        return await _resolve_youtube_channel(channel)
     if host in YOUTUBE_HOSTS or host in SOUNDCLOUD_HOSTS:
-        return await _resolve_ytdlp(query)
+        return TrackList(await _resolve_ytdlp(query))
     raise SourceError("Only YouTube, SoundCloud and Spotify links are supported.")

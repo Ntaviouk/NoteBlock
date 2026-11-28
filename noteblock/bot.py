@@ -153,7 +153,11 @@ class Music(commands.Cog):
             t.requester = member.mention
             player.add(t)
 
-        if len(tracks) > 1:
+        if tracks.artist:
+            artist = discord.utils.escape_markdown(tracks.artist)
+            which = "latest" if tracks.latest else "top"
+            msg = f"📜 Added {which} **{len(tracks)}** tracks by **{artist}** to the queue."
+        elif len(tracks) > 1:
             msg = f"📜 Added **{len(tracks)}** tracks to the queue."
         elif was_idle:
             msg = f"▶️ Starting {track_link(tracks[0])}"
