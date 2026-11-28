@@ -5,5 +5,5 @@ venv/
 .env
 *.log
 .ruff_cache/
-cookies.txt
+*cookies*.txt
 .cache
