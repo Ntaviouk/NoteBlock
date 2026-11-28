@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import functools
 import html
 import json
 import logging
@@ -66,16 +68,85 @@ class SourceError(Exception):
     """A user-facing error while looking up a track."""
 
 
+_COOKIE_HEADER = "# Netscape HTTP Cookie File"
+_COOKIE_HEADERS = (_COOKIE_HEADER, "# HTTP Cookie File")
+_COOKIE_FIELDS = 7
+_AUTH_COOKIES = frozenset({"SID", "__Secure-3PSID", "LOGIN_INFO"})
+
+
+@dataclass
+class CookieStats:
+    cookies: int = 0
+    dropped: int = 0
+    has_auth: bool = False
+
+
+def _normalize_cookies(text: str) -> tuple[str, CookieStats]:
+    """Repair a Netscape cookies.txt that was mangled by a web form or env var.
+
+    Returns the cleaned text and counts only; cookie values are never logged.
+    """
+    text = text.removeprefix("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
+    if "\n" not in text.strip() and "\\n" in text:
+        # Pasted as a single line with literal backslash sequences.
+        text = text.replace("\\n", "\n").replace("\\t", "\t")
+    stats = CookieStats()
+    lines: list[str] = []
+    for raw in text.split("\n"):
+        if not raw.strip():
+            continue
+        if raw.lstrip().startswith("#") and not raw.lstrip().startswith("#HttpOnly_"):
+            lines.append(raw.strip())
+            continue
+        fields = raw.split("\t")
+        if len(fields) != _COOKIE_FIELDS:
+            fields = raw.split(None, _COOKIE_FIELDS - 1)
+        if len(fields) != _COOKIE_FIELDS:
+            stats.dropped += 1
+            continue
+        stats.cookies += 1
+        stats.has_auth = stats.has_auth or fields[5] in _AUTH_COOKIES
+        lines.append("\t".join(fields))
+    if not lines or not lines[0].startswith(_COOKIE_HEADERS):
+        lines.insert(0, _COOKIE_HEADER)
+    return "\n".join(lines) + "\n", stats
+
+
+def _cookie_text() -> str | None:
+    """Raw cookies.txt text from YTDLP_COOKIES_B64 (preferred) or YTDLP_COOKIES."""
+    b64 = "".join((os.getenv("YTDLP_COOKIES_B64") or "").split())
+    if b64:
+        try:
+            raw = base64.b64decode(b64 + "=" * (-len(b64) % 4), validate=True)
+            return raw.decode("utf-8", errors="replace")
+        except ValueError:
+            log.warning("YTDLP_COOKIES_B64 is not valid base64; falling back to YTDLP_COOKIES")
+    return os.getenv("YTDLP_COOKIES") or None
+
+
+@functools.cache
 def _cookie_file() -> str | None:
-    data = os.getenv("YTDLP_COOKIES")
+    """Write the normalized cookies to a temp file once, on first use (after logging/.env setup)."""
+    data = _cookie_text()
     if not data:
+        log.debug("No YouTube cookies configured")
         return None
-    with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False, encoding="utf-8") as f:
-        f.write(data)
+    text, stats = _normalize_cookies(data)
+    message = (
+        "YouTube cookies loaded: %d cookies (%d malformed lines dropped), auth cookies present: %s"
+    )
+    level = logging.INFO if stats.cookies and stats.has_auth else logging.WARNING
+    log.log(level, message, stats.cookies, stats.dropped, "yes" if stats.has_auth else "no")
+    with tempfile.NamedTemporaryFile(
+        "w", suffix=".txt", delete=False, encoding="utf-8", newline="\n"
+    ) as f:
+        f.write(text)
     return f.name
 
 
-_COOKIE_FILE = _cookie_file()
+def load_cookies() -> str | None:
+    """Load the YouTube cookies now (logging the result); later calls reuse the same file."""
+    return _cookie_file()
 
 
 def ytdlp_cli_args() -> list[str]:
@@ -89,8 +160,8 @@ def ytdlp_cli_args() -> list[str]:
         "--no-playlist",
         *("--source-address", "0.0.0.0"),  # same IPv4 address as the extraction (URLs are IP-bound)
     ]
-    if _COOKIE_FILE:
-        args += ["--cookies", _COOKIE_FILE]
+    if cookies := _cookie_file():
+        args += ["--cookies", cookies]
     return args
 
 
@@ -107,8 +178,8 @@ def _ydl_opts(*, flat: bool, limit: int = MAX_PLAYLIST_TRACKS) -> dict:
     if flat:
         opts["extract_flat"] = "in_playlist"
         opts["playlistend"] = limit
-    if _COOKIE_FILE:
-        opts["cookiefile"] = _COOKIE_FILE
+    if cookies := _cookie_file():
+        opts["cookiefile"] = cookies
     return opts
 
 

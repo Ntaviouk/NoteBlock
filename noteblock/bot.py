@@ -228,6 +228,7 @@ def main() -> None:
     token = os.getenv("DISCORD_TOKEN")
     if not token:
         raise SystemExit("DISCORD_TOKEN is not set (see .env.example)")
+    sources.load_cookies()  # logs whether YouTube cookies were found
     NoteBlock().run(token, log_handler=None)
 
 
