@@ -161,6 +161,7 @@ The bot reads its configuration from environment variables. For local runs they 
 | `SPOTIFY_CLIENT_ID`, `SPOTIFY_CLIENT_SECRET` | No | Needed for Spotify albums and playlists. Also enables Spotify search for plain-text queries. |
 | `DEV_GUILD_ID` | No | Server (guild) ID for instant slash command sync. |
 | `YTDLP_COOKIES` | No | Contents of `cookies.txt` (Netscape format), for when YouTube blocks the server. |
+| `YTDLP_COOKIES_B64` | No | Base64 of `cookies.txt`; used instead of `YTDLP_COOKIES` when set. Recommended for Heroku, because web forms can mangle tabs. |
 
 Global slash command sync can take up to an hour. If `DEV_GUILD_ID` is set, commands are synced to that server immediately. This is convenient during development, but the commands are then registered only on that server. Leave the variable empty in production.
 
@@ -265,6 +266,13 @@ The `HEROKU_API_KEY` and `HEROKU_APP_NAME` secrets can stay repository secrets, 
 
 **YouTube: "Sign in to confirm you're not a bot".**
 YouTube often blocks data-center IP addresses, including Heroku's. Export your browser cookies to a `cookies.txt` file in Netscape format while logged in to YouTube (for example with the "Get cookies.txt LOCALLY" extension) and paste the entire file contents into the `YTDLP_COOKIES` variable. Use a dedicated throwaway account: the cookies grant access to the account, so treat them like a password and never commit them. Cookies expire over time; export them again when that happens.
+
+Web forms (such as the Heroku Dashboard) can turn the tabs in `cookies.txt` into spaces or change the newlines, which breaks the file. The bot repairs the common cases, but the reliable way is to set `YTDLP_COOKIES_B64` instead, which holds the base64-encoded file and survives any form:
+
+- PowerShell: `[Convert]::ToBase64String([IO.File]::ReadAllBytes("www.youtube.com_cookies.txt")) | Set-Clipboard`
+- bash: `base64 -w0 cookies.txt`
+
+Paste the result into `YTDLP_COOKIES_B64` (for example `heroku config:set YTDLP_COOKIES_B64="..."`). To check that the cookies loaded, look in the Heroku logs (`heroku logs --tail`) for the line `YouTube cookies loaded: N cookies (M malformed lines dropped), auth cookies present: yes`. A warning there means no cookies were parsed or the login cookies (`SID`, `__Secure-3PSID`, `LOGIN_INFO`) are missing, so export the file again while logged in to YouTube.
 
 **Spotify: error on a playlist.**
 The bot replies "Spotify returned no data (private playlist?)." Private playlists and Spotify-generated or editorial playlists (Daily Mix, Discover Weekly and similar) are not available through the public API. Make the playlist public or copy it into your own. For albums and playlists, also check that both `SPOTIFY_CLIENT_ID` and `SPOTIFY_CLIENT_SECRET` are set.
