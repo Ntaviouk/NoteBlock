@@ -276,9 +276,25 @@ def _short_error(e: Exception) -> str:
     return msg if len(msg) <= MAX_ERROR_LENGTH else msg[: MAX_ERROR_LENGTH - 1].rstrip() + "…"
 
 
-async def _extract(query: str, *, flat: bool, limit: int = MAX_PLAYLIST_TRACKS) -> dict:
+class _SilentLogger:
+    """yt-dlp ``logger`` that keeps everything, even its "ERROR: ..." lines, out of stderr."""
+
+    def debug(self, msg: str) -> None:
+        pass
+
+    warning = error = debug
+
+
+async def _extract(
+    query: str, *, flat: bool, limit: int = MAX_PLAYLIST_TRACKS, quiet_errors: bool = False
+) -> dict:
+    """``quiet_errors`` stops yt-dlp printing failures itself; they are still raised."""
+
     def run() -> dict | None:
-        with _ydl(_ydl_opts(flat=flat, limit=limit)) as ydl:
+        opts = _ydl_opts(flat=flat, limit=limit)
+        if quiet_errors:
+            opts["logger"] = _SilentLogger()
+        with _ydl(opts) as ydl:
             return ydl.extract_info(query, download=False)
 
     if youtube_blocked() and is_youtube_query(query):
@@ -395,7 +411,7 @@ class TrackList(list[Track]):
 
 # --------------------------------------------------------------------------- YouTube / SoundCloud
 
-SOUNDCLOUD_CANDIDATES = 5  # search results considered by the fallback
+SOUNDCLOUD_CANDIDATES = 10  # search results considered by the fallback
 SOUNDCLOUD_MIN_DURATION = 35  # seconds; SoundCloud Go+ tracks are served as 30 s previews
 SOUNDCLOUD_DURATION_TOLERANCE = 15  # seconds either way from the duration the metadata claims
 
@@ -412,7 +428,8 @@ def _plausible_duration(duration, expected: int | None) -> bool:
 async def _soundcloud_fallback(terms: str, duration: int | None, title: str) -> dict:
     """yt-dlp info of the SoundCloud track that best matches ``terms``, for when YouTube is out.
 
-    Takes the first search result of about the expected ``duration`` that isn't a preview snippet.
+    Takes the first search result of about the expected ``duration`` that isn't a preview snippet
+    and can be extracted at all (DRM-protected, geo-blocked or removed tracks are skipped).
     """
     found = await _extract(
         f"scsearch{SOUNDCLOUD_CANDIDATES}:{terms}", flat=True, limit=SOUNDCLOUD_CANDIDATES
@@ -422,8 +439,9 @@ async def _soundcloud_fallback(terms: str, duration: int | None, title: str) -> 
         if not link or not _plausible_duration(entry.get("duration"), duration):
             continue
         try:
-            info = await _extract(link, flat=False)
-        except SourceError:
+            info = await _extract(link, flat=False, quiet_errors=True)
+        except SourceError as e:
+            log.info("SoundCloud candidate %r skipped: %s", entry.get("title") or link, e)
             continue
         if "preview" in str(info.get("format_id")) or not _plausible_duration(
             info.get("duration"), duration
