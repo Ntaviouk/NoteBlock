@@ -1,51 +1,130 @@
-<p align="center"><img src="assets/logo.png" width="160"></p>
+<p align="center"><img src="assets/logo.png" alt="NoteBlock logo" width="160"></p>
 
 <h1 align="center">NoteBlock</h1>
 
-Discord-бот для відтворення музики в голосових каналах. Приймає посилання на YouTube, SoundCloud і Spotify або просто назву пісні (тоді шукає на YouTube). Працює через слеш-команди.
+<p align="center">A self-hosted Discord music bot for YouTube, SoundCloud and Spotify, controlled with slash commands.</p>
 
-## Команди
+<!-- Replace OWNER/REPO with your GitHub repository path in the CI/CD badge below. -->
+<p align="center">
+  <a href="https://github.com/OWNER/REPO/actions/workflows/deploy.yml"><img src="https://github.com/OWNER/REPO/actions/workflows/deploy.yml/badge.svg" alt="CI/CD status"></a>
+  <img src="https://img.shields.io/badge/python-3.11%2B-3776AB?logo=python&logoColor=white" alt="Python 3.11+">
+  <img src="https://img.shields.io/badge/discord.py-2.6.4%2B-5865F2?logo=discord&logoColor=white" alt="discord.py 2.6.4+">
+</p>
 
-| Команда | Що робить |
+## Table of contents
+
+- [Features](#features)
+- [Commands](#commands)
+- [Supported sources](#supported-sources)
+- [Project structure](#project-structure)
+- [Requirements](#requirements)
+- [Getting started](#getting-started)
+  - [Create the Discord application](#create-the-discord-application)
+  - [Run locally](#run-locally)
+  - [Configuration](#configuration)
+- [Deployment](#deployment)
+  - [Heroku](#heroku)
+  - [CI/CD pipeline](#cicd-pipeline)
+  - [GitHub secrets](#github-secrets)
+- [Troubleshooting](#troubleshooting)
+- [License](#license)
+
+## Features
+
+- Plays audio in voice channels from YouTube (videos, YouTube Music, playlists), SoundCloud and Spotify (tracks, albums, playlists).
+- Accepts a plain-text query instead of a link and plays the first YouTube search result.
+- Per-server queue with a playback loop; the queue and player state are kept in memory.
+- Slash-command interface (`/play`, `/skip`, `/queue`, `/stop`). No privileged gateway intents are required.
+- Adds up to 100 tracks from a single album or playlist link.
+- Disconnects automatically after 5 minutes with an empty queue, or when no humans are left in the voice channel.
+- Sets its own avatar from `assets/logo.png` on startup if the bot account has none.
+- Ships with a `Dockerfile`, a Heroku manifest and a GitHub Actions workflow for checks and deployment.
+
+## Commands
+
+| Command | Description |
 |---|---|
-| `/play <посилання або назва>` | Додає трек, альбом чи плейлист у чергу. Ти маєш бути в голосовому каналі. Бот під'єднується до нього і запускає відтворення. |
-| `/skip` | Пропускає поточний трек. |
-| `/queue` | Показує поточний трек і перші 10 треків черги. |
-| `/stop` | Зупиняє музику, очищає чергу і виходить із каналу. |
+| `/play <link or query>` | Adds a track, album or playlist to the queue. You must be in a voice channel. The bot joins it and starts playback. |
+| `/skip` | Skips the current track. |
+| `/queue` | Shows the current track and the first 10 tracks in the queue. |
+| `/stop` | Stops playback, clears the queue and leaves the channel. |
 
-Підтримувані джерела:
+All commands are guild-only (they are not available in DMs). The bot's reply messages are currently written in Ukrainian; they are string literals in `noteblock/bot.py`, `noteblock/player.py` and `noteblock/sources.py`.
 
-- YouTube (відео, `music.youtube.com`, плейлисти) і SoundCloud: через yt-dlp.
-- Текстовий запит без посилання: береться перший результат пошуку YouTube.
-- Spotify (треки, альбоми, плейлисти): Spotify не дозволяє стрімити аудіо, тому бот читає з нього виконавця і назву та шукає звук на YouTube за запитом «виконавець + назва». Збіг не завжди ідеальний.
-  - Окремі треки працюють без жодних ключів.
-  - Для альбомів і плейлистів потрібні `SPOTIFY_CLIENT_ID` і `SPOTIFY_CLIENT_SECRET` (отримати на <https://developer.spotify.com/dashboard>).
-- З одного посилання додається до 100 треків.
-- Бот сам виходить з каналу, якщо черга порожня 5 хвилин, або коли в каналі не лишилося людей.
-- Якщо бот уже грає в одному каналі, в інший він не піде, поки не закінчить.
+## Supported sources
 
-## Створення бота в Discord Developer Portal
+| Input | How it is handled |
+|---|---|
+| YouTube (videos, `music.youtube.com`, playlists) and SoundCloud links | Resolved and streamed through yt-dlp. A `watch?v=...&list=...` link adds only that video; a `/playlist?list=...` link adds the playlist. |
+| Plain-text query | The first YouTube search result is used. |
+| Spotify tracks, albums and playlists | Spotify does not allow audio streaming, so the bot reads the artist and title from Spotify and searches YouTube for "artist + title". The match is not always exact. |
 
-1. Відкрий <https://discord.com/developers/applications> і натисни **New Application**.
-2. У розділі **Bot** натисни **Reset Token** і скопіюй токен. Це значення `DISCORD_TOKEN`, нікому його не показуй.
-3. Privileged Gateway Intents вмикати не потрібно.
-4. Запроси бота на сервер за посиланням (підстав `CLIENT_ID` зі сторінки **General Information**, поле Application ID):
+Spotify details:
 
-   ```
+- Single tracks work without any API keys.
+- Albums and playlists require `SPOTIFY_CLIENT_ID` and `SPOTIFY_CLIENT_SECRET`. Create credentials at <https://developer.spotify.com/dashboard>.
+
+Limits and behavior:
+
+- A single link adds at most 100 tracks.
+- The bot leaves the voice channel when the queue has been empty for 5 minutes, or when no one else is left in the channel.
+- If the bot is already playing in one voice channel, it will not move to another channel until playback finishes.
+
+## Project structure
+
+```text
+.
+├── assets/
+│   └── logo.png              # Logo; also used as the bot avatar on startup
+├── noteblock/
+│   ├── __init__.py
+│   ├── __main__.py           # Entry point (python -m noteblock)
+│   ├── bot.py                # Bot class, slash commands, voice state handling
+│   ├── player.py             # Per-server queue and playback loop, idle timeout
+│   └── sources.py            # Query resolution: yt-dlp, Spotify, text search
+├── .github/workflows/
+│   └── deploy.yml            # CI/CD: checks and Heroku deployment
+├── .env.example              # Template for environment variables
+├── Dockerfile                # Container image (Python, FFmpeg, libopus, deno)
+├── heroku.yml                # Heroku container build config (worker)
+├── pyproject.toml            # Project metadata and ruff configuration
+└── requirements.txt          # Python dependencies
+```
+
+## Requirements
+
+- Python 3.11 or newer (the Docker image and CI use Python 3.12)
+- FFmpeg available in `PATH` (included in the Docker image)
+- Optional: [deno](https://deno.com), a JavaScript runtime that yt-dlp uses for YouTube (included in the Docker image)
+- A Discord bot token
+- Optional: Spotify API credentials, for albums and playlists
+
+Python dependencies (`requirements.txt`): `discord.py[voice]`, `yt-dlp[default]`, `spotipy`, `aiohttp`, `python-dotenv`.
+
+## Getting started
+
+### Create the Discord application
+
+1. Open <https://discord.com/developers/applications> and click **New Application**.
+2. In the **Bot** section, click **Reset Token** and copy the token. This is the value of `DISCORD_TOKEN`. Keep it private.
+3. Privileged Gateway Intents do not need to be enabled.
+4. Invite the bot to your server using the URL below. Replace `CLIENT_ID` with the Application ID from the **General Information** page.
+
+   ```text
    https://discord.com/oauth2/authorize?client_id=CLIENT_ID&scope=bot+applications.commands&permissions=3165184
    ```
 
-   `permissions=3165184` це сума прав: View Channel (1024) + Send Messages (2048) + Embed Links (16384) + Connect (1048576) + Speak (2097152).
+   `permissions=3165184` is the sum of these permissions:
 
-Аватар бот ставить сам із `assets/logo.png` при запуску, якщо в нього ще немає аватара.
+   | Permission | Value |
+   |---|---|
+   | View Channel | 1024 |
+   | Send Messages | 2048 |
+   | Embed Links | 16384 |
+   | Connect | 1048576 |
+   | Speak | 2097152 |
 
-## Локальний запуск
-
-Потрібно:
-
-- Python 3.11+
-- FFmpeg у `PATH`. На Windows: `winget install Gyan.FFmpeg`.
-- Необов'язково: [deno](https://deno.com), який yt-dlp використовує для роботи з YouTube.
+### Run locally
 
 ```bash
 python -m venv .venv
@@ -54,36 +133,42 @@ python -m venv .venv
 pip install -r requirements.txt
 
 cp .env.example .env        # Windows: copy .env.example .env
-# відкрий .env і впиши DISCORD_TOKEN (та за потреби інші змінні)
+# Open .env and set DISCORD_TOKEN (and any other variables you need)
 
 python -m noteblock
 ```
 
-Змінні `.env`:
+On Windows, FFmpeg can be installed with `winget install Gyan.FFmpeg`.
 
-| Змінна | Обов'язкова | Призначення |
+### Configuration
+
+The bot reads its configuration from environment variables. For local runs they are loaded from `.env`.
+
+| Variable | Required | Description |
 |---|---|---|
-| `DISCORD_TOKEN` | так | Токен бота. |
-| `SPOTIFY_CLIENT_ID`, `SPOTIFY_CLIENT_SECRET` | ні | Потрібні для альбомів і плейлистів Spotify. |
-| `DEV_GUILD_ID` | ні | ID сервера для миттєвої синхронізації слеш-команд. |
-| `YTDLP_COOKIES` | ні | Вміст `cookies.txt` (формат Netscape), якщо YouTube блокує сервер. |
+| `DISCORD_TOKEN` | Yes | Bot token. |
+| `SPOTIFY_CLIENT_ID`, `SPOTIFY_CLIENT_SECRET` | No | Needed for Spotify albums and playlists. |
+| `DEV_GUILD_ID` | No | Server (guild) ID for instant slash command sync. |
+| `YTDLP_COOKIES` | No | Contents of `cookies.txt` (Netscape format), for when YouTube blocks the server. |
 
-Глобальна синхронізація слеш-команд може тривати до години. Якщо вказати `DEV_GUILD_ID`, команди синхронізуються на цей сервер одразу. Під час розробки це зручніше, але тоді команди реєструються лише на ньому. На проді залиши змінну порожньою.
+Global slash command sync can take up to an hour. If `DEV_GUILD_ID` is set, commands are synced to that server immediately. This is convenient during development, but the commands are then registered only on that server. Leave the variable empty in production.
 
-## Деплой на Heroku
+## Deployment
 
-Бот працює як worker-процес (без web dyno) у Docker-контейнері. Збірка описана в `Dockerfile` і `heroku.yml`. Безкоштовного тарифу в Heroku немає, потрібен платний dyno (Eco або Basic).
+### Heroku
 
-Одноразове налаштування:
+The bot runs as a worker process (no web dyno) in a Docker container. The build is defined in `Dockerfile` and `heroku.yml`. Heroku has no free tier, so a paid dyno (Eco or Basic) is required.
 
-1. Створи застосунок і переведи його на контейнерний стек:
+One-time setup:
+
+1. Create the app and switch it to the container stack:
 
    ```bash
    heroku create my-noteblock
    heroku stack:set container -a my-noteblock
    ```
 
-2. Задай змінні середовища через Dashboard (Settings → Config Vars) або командою:
+2. Set the environment variables in the Dashboard (Settings → Config Vars) or from the CLI:
 
    ```bash
    heroku config:set -a my-noteblock \
@@ -92,46 +177,79 @@ python -m noteblock
      SPOTIFY_CLIENT_SECRET=...
    ```
 
-   `SPOTIFY_*` і `YTDLP_COOKIES` необов'язкові. Для багаторядкових cookies зручніше Dashboard.
-3. Отримай довгоживучий API-ключ:
+   `SPOTIFY_*` and `YTDLP_COOKIES` are optional. The Dashboard is easier to use for multi-line cookies.
+
+3. Create a long-lived API token:
 
    ```bash
    heroku authorizations:create
    ```
 
-   Значення `Token` з виводу це `HEROKU_API_KEY`.
-4. У GitHub-репозиторії відкрий Settings → Secrets and variables → Actions і додай секрети:
-   - `HEROKU_API_KEY`: токен із попереднього кроку;
-   - `HEROKU_APP_NAME`: назва застосунку (`my-noteblock`).
+   The `Token` value in the output is your `HEROKU_API_KEY`.
 
-Після цього кожен push у `main` запускає workflow **CI/CD** (`.github/workflows/deploy.yml`):
+4. In the GitHub repository, open Settings → Secrets and variables → Actions and add the [secrets](#github-secrets) listed below.
 
-1. перевірка: ruff, перевірка імпортів, збірка Docker-образу;
-2. деплой на Heroku через `git push`;
-3. `heroku ps:scale worker=1`, тобто worker запускається автоматично.
-
-Логи: `heroku logs --tail -a my-noteblock`.
-
-## Підключення GitHub-репозиторію
-
-Створи порожній репозиторій на GitHub (без README і `.gitignore`) і виконай:
+To connect a new GitHub repository, create an empty repository on GitHub (without a README or `.gitignore`) and run:
 
 ```bash
-git remote add origin <url-репозиторію>
+git remote add origin <repository-url>
 git push -u origin main
 ```
 
-Не забудь додати секрети `HEROKU_API_KEY` і `HEROKU_APP_NAME` (див. вище), інакше деплой у CI/CD завершиться помилкою.
+Add the `HEROKU_API_KEY` and `HEROKU_APP_NAME` secrets first. Without them the deploy job fails.
 
-## Проблеми та рішення
+Logs:
 
-**YouTube: «Sign in to confirm you're not a bot».** YouTube часто блокує IP дата-центрів, зокрема Heroku. Експортуй cookies зі свого браузера в `cookies.txt` у форматі Netscape (наприклад, розширенням «Get cookies.txt LOCALLY»), будучи залогіненим у YouTube. Встав увесь вміст файлу в змінну `YTDLP_COOKIES`. Краще користуватися окремим акаунтом, бо cookies дають доступ до акаунта. Через час cookies можуть застаріти, тоді експортуй їх заново.
+```bash
+heroku logs --tail -a my-noteblock
+```
 
-**Spotify: помилка на плейлисті.** Бот пише «Spotify не віддав дані (приватний плейлист?)». Приватні плейлисти та алгоритмічні/редакційні плейлисти Spotify (Daily Mix, Discover Weekly тощо) недоступні через публічний API. Зроби плейлист публічним або скопіюй його в свій. Для альбомів і плейлистів перевір також, що задані обидва ключі `SPOTIFY_CLIENT_ID` і `SPOTIFY_CLIENT_SECRET`.
+### CI/CD pipeline
 
-**Слеш-команди не з'являються.**
-- Глобальна синхронізація займає до години. Для швидкої перевірки встанови `DEV_GUILD_ID`.
-- Бота могли запросити без `applications.commands`. Запроси його ще раз за посиланням із розділу про створення бота.
-- Перезапусти клієнт Discord (Ctrl+R).
+The workflow **CI/CD** (`.github/workflows/deploy.yml`) runs on pushes to `main`, on pull requests and on manual dispatch. Runs for the same ref are serialized (`concurrency` group with `cancel-in-progress: false`), so a run in progress is not cancelled by a newer one.
 
-**Бот не підключається до голосового каналу.** Перевір, що в нього є права Connect і Speak на цей канал, а на машині встановлено FFmpeg (у Docker-образі він уже є).
+**`check` job** (every trigger):
+
+1. Check out the repository and set up Python 3.12 with pip caching.
+2. Install `requirements.txt` and `ruff`.
+3. `ruff check .` (lint).
+4. `ruff format --check .` (formatting).
+5. Import check: `python -c "import noteblock.bot, noteblock.player, noteblock.sources"`.
+6. `docker build -t noteblock .`
+
+**`deploy` job** (runs after `check` passes, and only for pushes or manual dispatch on `main`, never for pull requests):
+
+1. Verify that `HEROKU_API_KEY` and `HEROKU_APP_NAME` are set; fail with an error message otherwise.
+2. Check out the repository with full history.
+3. Install the Heroku CLI.
+4. `heroku stack:set container -a "$HEROKU_APP_NAME"`
+5. Force-push `HEAD` to the `main` branch of the Heroku git remote, which triggers the container build.
+6. `heroku ps:scale worker=1`, so the worker starts automatically.
+
+### GitHub secrets
+
+| Secret | Description |
+|---|---|
+| `HEROKU_API_KEY` | Token from `heroku authorizations:create`. |
+| `HEROKU_APP_NAME` | Heroku app name (for example `my-noteblock`). |
+
+## Troubleshooting
+
+**YouTube: "Sign in to confirm you're not a bot".**
+YouTube often blocks data-center IP addresses, including Heroku's. Export your browser cookies to a `cookies.txt` file in Netscape format while logged in to YouTube (for example with the "Get cookies.txt LOCALLY" extension) and paste the entire file contents into the `YTDLP_COOKIES` variable. Use a dedicated throwaway account: the cookies grant access to the account, so treat them like a password and never commit them. Cookies expire over time; export them again when that happens.
+
+**Spotify: error on a playlist.**
+The bot replies "Spotify не віддав дані (приватний плейлист?)" ("Spotify returned no data (private playlist?)"). Private playlists and Spotify-generated or editorial playlists (Daily Mix, Discover Weekly and similar) are not available through the public API. Make the playlist public or copy it into your own. For albums and playlists, also check that both `SPOTIFY_CLIENT_ID` and `SPOTIFY_CLIENT_SECRET` are set.
+
+**Slash commands do not appear.**
+
+- Global sync can take up to an hour. For a quick check, set `DEV_GUILD_ID`.
+- The bot may have been invited without the `applications.commands` scope. Invite it again using the URL from [Create the Discord application](#create-the-discord-application).
+- Restart the Discord client (Ctrl+R).
+
+**The bot does not join the voice channel.**
+Check that it has the Connect and Speak permissions for that channel, and that FFmpeg is installed on the machine (the Docker image already includes it).
+
+## License
+
+No license has been specified yet.
