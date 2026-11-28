@@ -21,6 +21,7 @@ log = logging.getLogger(__name__)
 
 IDLE_TIMEOUT = 5 * 60  # leave the voice channel after this many seconds with an empty queue
 EMBED_COLOR = 0x8B5A3C  # note block brown
+MIN_BITRATE, MAX_BITRATE = 64, 256  # kbps bounds for re-encoding to the voice channel's bitrate
 
 
 class YTDLPAudio(discord.FFmpegOpusAudio):
@@ -28,9 +29,12 @@ class YTDLPAudio(discord.FFmpegOpusAudio):
 
     YouTube rejects stream URLs fetched by anything but yt-dlp, so yt-dlp does the downloading.
     ``cleanup()`` also reaps the yt-dlp process so skipping/stopping never leaves orphans.
+
+    With ``copy`` (the source is already Opus) FFmpeg only remuxes the stream into Ogg, which
+    avoids a lossy second encode; otherwise it encodes to Opus at ``bitrate`` kbps.
     """
 
-    def __init__(self, page_url: str) -> None:
+    def __init__(self, page_url: str, *, copy: bool, bitrate: int) -> None:
         # With "-o -" yt-dlp still writes fragment files (DASH/HLS) into its working directory,
         # so give every process its own scratch directory and delete it on cleanup.
         self._workdir: str | None = tempfile.mkdtemp(prefix="noteblock-")
@@ -38,7 +42,12 @@ class YTDLPAudio(discord.FFmpegOpusAudio):
         try:
             self._ytdlp = self._spawn(page_url)
             super().__init__(
-                self._ytdlp.stdout, pipe=True, before_options="-nostdin", options="-vn"
+                self._ytdlp.stdout,
+                pipe=True,
+                codec="copy" if copy else None,  # discord.py: anything but copy/opus -> libopus
+                bitrate=bitrate,
+                before_options="-nostdin",
+                options="-vn",
             )
         except BaseException:
             self._stop_ytdlp()
@@ -132,9 +141,20 @@ class GuildPlayer:
             log.error("Playback error in guild %s: %s", self.guild.id, error)
         self.bot.loop.call_soon_threadsafe(self._next.set)
 
+    def clear(self) -> int:
+        """Drop all upcoming tracks (the current one keeps playing); returns how many."""
+        removed = 0
+        while not self.queue.empty():
+            self.queue.get_nowait()
+            removed += 1
+        return removed
+
     @staticmethod
-    def _source(track: Track) -> YTDLPAudio:
-        return YTDLPAudio(track.source_url or track.query)
+    def _source(track: Track, vc: discord.VoiceClient) -> YTDLPAudio:
+        bitrate = min(max(vc.channel.bitrate // 1000, MIN_BITRATE), MAX_BITRATE)
+        return YTDLPAudio(
+            track.source_url or track.query, copy=track.acodec == "opus", bitrate=bitrate
+        )
 
     async def _loop(self) -> None:
         while not self._closed:
@@ -154,7 +174,7 @@ class GuildPlayer:
 
             try:
                 await track.resolve()
-                source = self._source(track)
+                source = self._source(track, vc)
             except SourceError as e:
                 await self._say(f"⚠️ {e} Skipping.")
                 continue
@@ -203,8 +223,7 @@ class GuildPlayer:
             return
         self._closed = True
         self.bot.players.pop(self.guild.id, None)
-        while not self.queue.empty():
-            self.queue.get_nowait()
+        self.clear()
         vc = self.guild.voice_client
         if vc is not None:
             await vc.disconnect(force=True)

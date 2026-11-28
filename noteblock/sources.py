@@ -20,6 +20,9 @@ log = logging.getLogger(__name__)
 
 MAX_PLAYLIST_TRACKS = 100
 STREAM_URL_TTL = 5 * 60  # seconds a resolved stream URL is trusted before re-extracting
+# Prefer Opus so the player can remux it as-is instead of re-encoding. Shared by the extraction
+# (Track.resolve) and the yt-dlp download process so both pick the same format.
+AUDIO_FORMAT = "bestaudio[acodec=opus]/bestaudio/best"
 
 YOUTUBE_HOSTS = {"youtube.com", "m.youtube.com", "music.youtube.com", "youtu.be"}
 SOUNDCLOUD_HOSTS = {"soundcloud.com", "m.soundcloud.com", "on.soundcloud.com"}
@@ -65,7 +68,7 @@ _COOKIE_FILE = _cookie_file()
 def ytdlp_cli_args() -> list[str]:
     """Arguments for ``python -m yt_dlp`` that make it stream the best audio track to stdout."""
     args = [
-        *("-f", "bestaudio/best"),
+        *("-f", AUDIO_FORMAT),
         *("-o", "-"),
         "--quiet",
         "--no-warnings",
@@ -80,7 +83,7 @@ def ytdlp_cli_args() -> list[str]:
 
 def _ydl_opts(*, flat: bool) -> dict:
     opts = {
-        "format": "bestaudio/best",
+        "format": AUDIO_FORMAT,
         "quiet": True,
         "no_warnings": True,
         "noprogress": True,
@@ -129,10 +132,14 @@ class Track:
     stream_url: str | None = None
     source_url: str | None = None  # page URL yt-dlp resolved this track to (what it downloads)
     headers: dict[str, str] = field(default_factory=dict)
+    acodec: str | None = None  # audio codec of the resolved format, e.g. "opus"
+    abr: float | None = None  # its average bitrate in kbps, if known
     resolved_at: float = 0.0
 
     def apply_info(self, info: dict) -> None:
         self.stream_url = info.get("url")
+        self.acodec = info.get("acodec")
+        self.abr = info.get("abr")
         self.source_url = info.get("webpage_url") or info.get("original_url") or self.source_url
         self.headers = info.get("http_headers") or {}
         self.title = info.get("title") or self.title
@@ -239,20 +246,46 @@ class SpotifyResolver:
                 "SPOTIFY_CLIENT_SECRET in the bot's settings."
             )
 
-        tracks = []
-        for artist, name, duration, link in items[:MAX_PLAYLIST_TRACKS]:
-            full = f"{artist} — {name}" if artist else name
-            tracks.append(
-                Track(
-                    title=full,
-                    query=f"ytsearch1:{artist} - {name} audio",
-                    duration=duration,
-                    webpage_url=link,
-                )
-            )
+        tracks = [self._make_track(*item) for item in items[:MAX_PLAYLIST_TRACKS]]
         if not tracks:
             raise SourceError("This Spotify link has no tracks.")
         return tracks
+
+    @staticmethod
+    def _make_track(artist: str, name: str, duration: int | None, link: str | None) -> Track:
+        return Track(
+            title=f"{artist} — {name}" if artist else name,
+            query=f"ytsearch1:{artist} - {name} audio",
+            duration=duration,
+            webpage_url=link,
+        )
+
+    async def search_track(self, text: str) -> Track | None:
+        """Find a track by free text via the Spotify API; None if unavailable or not found."""
+        if self.sp is None:
+            return None
+        try:
+            found = await asyncio.to_thread(self.sp.search, q=text, type="track", limit=1)
+            items = found["tracks"]["items"]
+        except Exception as e:  # spotipy raises several exception types
+            log.warning("Spotify search failed for %r: %s", text, e)
+            return None
+        item = self._api_item(items[0]) if items else None
+        return self._make_track(*item) if item else None
+
+    @staticmethod
+    def _api_item(t: dict | None) -> tuple[str, str, int | None, str | None] | None:
+        """(artists, name, duration in seconds, Spotify URL) from an API track object."""
+        if not t or t.get("type", "track") != "track" or not t.get("name"):
+            return None
+        artists = ", ".join(a["name"] for a in t.get("artists", []) if a.get("name"))
+        duration = _int(t.get("duration_ms"))
+        return (
+            artists,
+            t["name"],
+            duration // 1000 if duration else None,
+            (t.get("external_urls") or {}).get("spotify"),
+        )
 
     def _fetch_api(self, kind: str, sid: str) -> list[tuple[str, str, int | None, str | None]]:
         sp = self.sp
@@ -272,21 +305,7 @@ class SpotifyResolver:
                 page = sp.next(page)
                 raw.extend(i.get("track") for i in page["items"])
 
-        result = []
-        for t in raw:
-            if not t or t.get("type", "track") != "track" or not t.get("name"):
-                continue
-            artists = ", ".join(a["name"] for a in t.get("artists", []) if a.get("name"))
-            duration = _int(t.get("duration_ms"))
-            result.append(
-                (
-                    artists,
-                    t["name"],
-                    duration // 1000 if duration else None,
-                    (t.get("external_urls") or {}).get("spotify"),
-                )
-            )
-        return result
+        return [item for t in raw if (item := self._api_item(t))]
 
     @staticmethod
     async def _fetch_page(session: aiohttp.ClientSession, url: str, user_agent: str) -> str | None:
@@ -388,7 +407,8 @@ async def resolve(
         raise SourceError("Empty query.")
 
     if not re.match(r"https?://", query, re.IGNORECASE):
-        return await _search_youtube(query)
+        track = await spotify.search_track(query)
+        return [track] if track else await _search_youtube(query)
 
     host = _host(query)
     if host in SPOTIFY_HOSTS:
