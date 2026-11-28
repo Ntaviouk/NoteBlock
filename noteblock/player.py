@@ -80,7 +80,7 @@ class GuildPlayer:
                 async with asyncio.timeout(IDLE_TIMEOUT):
                     track = await self.queue.get()
             except TimeoutError:
-                await self._say("💤 Черга порожня — виходжу з каналу.")
+                await self._say("💤 The queue is empty — leaving the channel.")
                 await self.destroy()
                 return
 
@@ -93,11 +93,11 @@ class GuildPlayer:
                 await track.resolve()
                 source = self._source(track)
             except SourceError as e:
-                await self._say(f"⚠️ {e} Пропускаю.")
+                await self._say(f"⚠️ {e} Skipping.")
                 continue
             except Exception:
                 log.exception("Failed to prepare %s", track.query)
-                await self._say(f"⚠️ Не вдалося відтворити «{track.title}». Пропускаю.")
+                await self._say(f"⚠️ Couldn't play “{track.title}”. Skipping.")
                 continue
 
             self.current = track
@@ -114,16 +114,16 @@ class GuildPlayer:
 
     def now_playing_embed(self) -> discord.Embed:
         track = self.current
-        embed = discord.Embed(title="🎵 Зараз грає", color=EMBED_COLOR)
+        embed = discord.Embed(title="🎵 Now playing", color=EMBED_COLOR)
         if track is None:
-            embed.description = "Нічого не грає."
+            embed.description = "Nothing is playing."
             return embed
         embed.description = track_link(track)
-        embed.add_field(name="Тривалість", value=fmt_duration(track.duration))
+        embed.add_field(name="Duration", value=fmt_duration(track.duration))
         if track.requester:
-            embed.add_field(name="Замовив(-ла)", value=track.requester)
+            embed.add_field(name="Requested by", value=track.requester)
         if self.queue.qsize():
-            embed.add_field(name="У черзі", value=str(self.queue.qsize()))
+            embed.add_field(name="In queue", value=str(self.queue.qsize()))
         if track.thumbnail:
             embed.set_thumbnail(url=track.thumbnail)
         return embed

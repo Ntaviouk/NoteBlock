@@ -77,9 +77,9 @@ async def _extract(query: str, *, flat: bool) -> dict:
         info = await asyncio.to_thread(run)
     except yt_dlp.utils.DownloadError as e:
         msg = str(e).removeprefix("ERROR: ")
-        raise SourceError(f"Не вдалося отримати трек: {msg[:300]}") from e
+        raise SourceError(f"Couldn't fetch the track: {msg[:300]}") from e
     if not info:
-        raise SourceError("Нічого не знайдено.")
+        raise SourceError("Nothing found.")
     return info
 
 
@@ -119,11 +119,11 @@ class Track:
         if "entries" in info:
             entries = [e for e in info["entries"] if e]
             if not entries:
-                raise SourceError(f"Не знайшов аудіо для «{self.title}».")
+                raise SourceError(f"Couldn't find audio for “{self.title}”.")
             info = entries[0]
         self.apply_info(info)
         if not self.stream_url:
-            raise SourceError(f"У «{self.title}» немає аудіопотоку.")
+            raise SourceError(f"“{self.title}” has no audio stream.")
 
 
 # --------------------------------------------------------------------------- YouTube / SoundCloud
@@ -149,7 +149,7 @@ async def _resolve_ytdlp(url: str) -> list[Track]:
                 )
             )
         if not tracks:
-            raise SourceError("Плейлист порожній або недоступний.")
+            raise SourceError("The playlist is empty or unavailable.")
         return tracks
 
     track = Track(title=info.get("title") or url, query=info.get("webpage_url") or url)
@@ -161,7 +161,7 @@ async def _search_youtube(text: str) -> list[Track]:
     info = await _extract(f"ytsearch1:{text}", flat=False)
     entries = [e for e in info.get("entries", []) if e]
     if not entries:
-        raise SourceError(f"Нічого не знайдено за запитом «{text}».")
+        raise SourceError(f"Nothing found for “{text}”.")
     e = entries[0]
     track = Track(title=e.get("title") or text, query=e.get("webpage_url") or f"ytsearch1:{text}")
     track.apply_info(e)
@@ -192,7 +192,7 @@ class SpotifyResolver:
 
         m = SPOTIFY_RE.search(url)
         if not m:
-            raise SourceError("Підтримуються лише посилання Spotify на трек, альбом або плейлист.")
+            raise SourceError("Only Spotify track, album and playlist links are supported.")
         kind, sid = m.groups()
 
         if self.sp is not None:
@@ -200,13 +200,13 @@ class SpotifyResolver:
                 items = await asyncio.to_thread(self._fetch_api, kind, sid)
             except Exception as e:  # spotipy raises several exception types
                 log.warning("Spotify API error: %s", e)
-                raise SourceError("Spotify не віддав дані (приватний плейлист?).") from e
+                raise SourceError("Spotify returned no data (private playlist?).") from e
         elif kind == "track":
             items = [await self._scrape_track(url, session)]
         else:
             raise SourceError(
-                "Для альбомів і плейлистів Spotify потрібні SPOTIFY_CLIENT_ID і "
-                "SPOTIFY_CLIENT_SECRET у налаштуваннях бота."
+                "Spotify albums and playlists need SPOTIFY_CLIENT_ID and "
+                "SPOTIFY_CLIENT_SECRET in the bot's settings."
             )
 
         tracks = []
@@ -221,7 +221,7 @@ class SpotifyResolver:
                 )
             )
         if not tracks:
-            raise SourceError("У цьому Spotify-посиланні немає треків.")
+            raise SourceError("This Spotify link has no tracks.")
         return tracks
 
     def _fetch_api(self, kind: str, sid: str) -> list[tuple[str, str, int | None, str | None]]:
@@ -263,12 +263,12 @@ class SpotifyResolver:
         """Fallback without API keys: read the public page's OpenGraph tags."""
         async with session.get(url, headers={"User-Agent": USER_AGENT}) as resp:
             if resp.status != 200:
-                raise SourceError("Не вдалося відкрити сторінку Spotify.")
+                raise SourceError("Couldn't open the Spotify page.")
             page = await resp.text()
         meta = {k: html.unescape(v) for k, v in META_RE.findall(page)}
         name = meta.get("title")
         if not name:
-            raise SourceError("Не вдалося прочитати назву треку зі Spotify.")
+            raise SourceError("Couldn't read the track title from Spotify.")
         # og:description looks like "Artist · Album · Song · 2021"
         artist = meta.get("description", "").split(" · ")[0].strip()
         return artist, name, None, url
@@ -287,7 +287,7 @@ async def resolve(
 ) -> list[Track]:
     query = query.strip().strip("<>")
     if not query:
-        raise SourceError("Порожній запит.")
+        raise SourceError("Empty query.")
 
     if not re.match(r"https?://", query, re.IGNORECASE):
         return await _search_youtube(query)
@@ -297,4 +297,4 @@ async def resolve(
         return await spotify.resolve(query, session)
     if host in YOUTUBE_HOSTS or host in SOUNDCLOUD_HOSTS:
         return await _resolve_ytdlp(query)
-    raise SourceError("Підтримуються посилання YouTube, SoundCloud і Spotify.")
+    raise SourceError("Only YouTube, SoundCloud and Spotify links are supported.")

@@ -95,14 +95,16 @@ class Music(commands.Cog):
             self.bot.players[interaction.guild_id] = player
         return player
 
-    @app_commands.command(name="play", description="Зіграти трек з YouTube, SoundCloud або Spotify")
-    @app_commands.describe(query="Посилання на YouTube, SoundCloud або Spotify (або назва пісні)")
+    @app_commands.command(
+        name="play", description="Play a track from YouTube, SoundCloud or Spotify"
+    )
+    @app_commands.describe(query="YouTube, SoundCloud or Spotify link (or a song name)")
     @app_commands.guild_only()
     async def play(self, interaction: discord.Interaction, query: str) -> None:
         member = interaction.user
         if not isinstance(member, discord.Member) or not member.voice or not member.voice.channel:
             await interaction.response.send_message(
-                "🔇 Спочатку зайди в голосовий канал.", ephemeral=True
+                "🔇 Join a voice channel first.", ephemeral=True
             )
             return
         channel = member.voice.channel
@@ -110,7 +112,8 @@ class Music(commands.Cog):
         vc = interaction.guild.voice_client
         if isinstance(vc, discord.VoiceClient) and vc.channel != channel and vc.is_playing():
             await interaction.response.send_message(
-                f"🎶 Я вже граю в {vc.channel.mention}. Зайди туди.", ephemeral=True
+                f"🎶 I'm already playing in {vc.channel.mention}. Join that channel.",
+                ephemeral=True,
             )
             return
 
@@ -123,7 +126,7 @@ class Music(commands.Cog):
             return
         except Exception:
             log.exception("Failed to resolve %r", query)
-            await interaction.followup.send("❌ Щось пішло не так під час пошуку треку.")
+            await interaction.followup.send("❌ Something went wrong while looking up the track.")
             return
 
         try:
@@ -134,7 +137,7 @@ class Music(commands.Cog):
         except (discord.ClientException, TimeoutError) as e:
             log.warning("Voice connect failed: %s", e)
             await interaction.followup.send(
-                "❌ Не можу підключитися до голосового каналу. Перевір мої права (Connect/Speak)."
+                "❌ Can't connect to the voice channel. Check my permissions (Connect/Speak)."
             )
             return
 
@@ -145,34 +148,34 @@ class Music(commands.Cog):
             player.add(t)
 
         if len(tracks) > 1:
-            msg = f"📜 Додав у чергу **{len(tracks)}** треків."
+            msg = f"📜 Added **{len(tracks)}** tracks to the queue."
         elif was_idle:
-            msg = f"▶️ Запускаю {track_link(tracks[0])}"
+            msg = f"▶️ Starting {track_link(tracks[0])}"
         else:
-            msg = f"➕ Додав у чергу: {track_link(tracks[0])} (позиція {player.queue.qsize()})"
+            msg = f"➕ Queued: {track_link(tracks[0])} (position {player.queue.qsize()})"
         await interaction.followup.send(msg, suppress_embeds=True)
 
-    @app_commands.command(name="skip", description="Пропустити поточний трек")
+    @app_commands.command(name="skip", description="Skip the current track")
     @app_commands.guild_only()
     async def skip(self, interaction: discord.Interaction) -> None:
         player = self.bot.players.get(interaction.guild_id)
         if player is None or player.current is None:
-            await interaction.response.send_message("Зараз нічого не грає.", ephemeral=True)
+            await interaction.response.send_message("Nothing is playing right now.", ephemeral=True)
             return
         skipped = player.skip()
-        title = track_link(skipped) if skipped else "трек"
-        await interaction.response.send_message(f"⏭️ Пропущено: {title}", suppress_embeds=True)
+        title = track_link(skipped) if skipped else "track"
+        await interaction.response.send_message(f"⏭️ Skipped: {title}", suppress_embeds=True)
 
-    @app_commands.command(name="queue", description="Показати чергу треків")
+    @app_commands.command(name="queue", description="Show the track queue")
     @app_commands.guild_only()
     async def queue(self, interaction: discord.Interaction) -> None:
         player = self.bot.players.get(interaction.guild_id)
         if player is None or (player.current is None and player.queue.empty()):
-            await interaction.response.send_message("Черга порожня.", ephemeral=True)
+            await interaction.response.send_message("The queue is empty.", ephemeral=True)
             return
-        embed = discord.Embed(title="📜 Черга", color=EMBED_COLOR)
+        embed = discord.Embed(title="📜 Queue", color=EMBED_COLOR)
         if player.current:
-            embed.add_field(name="Зараз грає", value=track_link(player.current), inline=False)
+            embed.add_field(name="Now playing", value=track_link(player.current), inline=False)
         upcoming = player.upcoming
         if upcoming:
             lines = [
@@ -180,22 +183,22 @@ class Music(commands.Cog):
                 for i, t in enumerate(upcoming[:10], start=1)
             ]
             if len(upcoming) > 10:
-                lines.append(f"…і ще {len(upcoming) - 10}")
-            embed.add_field(name="Далі", value="\n".join(lines)[:1024], inline=False)
+                lines.append(f"…and {len(upcoming) - 10} more")
+            embed.add_field(name="Up next", value="\n".join(lines)[:1024], inline=False)
         await interaction.response.send_message(embed=embed)
 
-    @app_commands.command(name="stop", description="Зупинити музику, очистити чергу і вийти")
+    @app_commands.command(name="stop", description="Stop the music, clear the queue and leave")
     @app_commands.guild_only()
     async def stop(self, interaction: discord.Interaction) -> None:
         player = self.bot.players.get(interaction.guild_id)
         if player is None and interaction.guild.voice_client is None:
-            await interaction.response.send_message("Я і так мовчу.", ephemeral=True)
+            await interaction.response.send_message("I'm not playing anything.", ephemeral=True)
             return
         if player:
             await player.destroy()
         elif interaction.guild.voice_client:
             await interaction.guild.voice_client.disconnect(force=True)
-        await interaction.response.send_message("⏹️ Зупинено. Бувай!")
+        await interaction.response.send_message("⏹️ Stopped. Bye!")
 
 
 def main() -> None:

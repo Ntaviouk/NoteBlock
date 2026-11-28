@@ -49,7 +49,7 @@
 | `/queue` | Shows the current track and the first 10 tracks in the queue. |
 | `/stop` | Stops playback, clears the queue and leaves the channel. |
 
-All commands are guild-only (they are not available in DMs). The bot's reply messages are currently written in Ukrainian; they are string literals in `noteblock/bot.py`, `noteblock/player.py` and `noteblock/sources.py`.
+All commands are guild-only (they are not available in DMs). The bot's reply messages are written in English; they are string literals in `noteblock/bot.py`, `noteblock/player.py` and `noteblock/sources.py`.
 
 ## Supported sources
 
@@ -239,7 +239,7 @@ The workflow **CI/CD** (`.github/workflows/deploy.yml`) runs on pushes to `main`
 YouTube often blocks data-center IP addresses, including Heroku's. Export your browser cookies to a `cookies.txt` file in Netscape format while logged in to YouTube (for example with the "Get cookies.txt LOCALLY" extension) and paste the entire file contents into the `YTDLP_COOKIES` variable. Use a dedicated throwaway account: the cookies grant access to the account, so treat them like a password and never commit them. Cookies expire over time; export them again when that happens.
 
 **Spotify: error on a playlist.**
-The bot replies "Spotify не віддав дані (приватний плейлист?)" ("Spotify returned no data (private playlist?)"). Private playlists and Spotify-generated or editorial playlists (Daily Mix, Discover Weekly and similar) are not available through the public API. Make the playlist public or copy it into your own. For albums and playlists, also check that both `SPOTIFY_CLIENT_ID` and `SPOTIFY_CLIENT_SECRET` are set.
+The bot replies "Spotify returned no data (private playlist?)." Private playlists and Spotify-generated or editorial playlists (Daily Mix, Discover Weekly and similar) are not available through the public API. Make the playlist public or copy it into your own. For albums and playlists, also check that both `SPOTIFY_CLIENT_ID` and `SPOTIFY_CLIENT_SECRET` are set.
 
 **Slash commands do not appear.**
 
