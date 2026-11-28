@@ -32,6 +32,7 @@
 
 - Plays audio in voice channels from YouTube (videos, YouTube Music, playlists), SoundCloud and Spotify (tracks, albums, playlists).
 - Accepts a plain-text query instead of a link. It is searched on Spotify first when Spotify credentials are set, and the audio is then found on YouTube; without credentials (or without a match) the first YouTube search result is played.
+- Keeps playing when YouTube blocks the bot (sign-in check): Spotify tracks and text queries, which only search YouTube for the audio, are then played from SoundCloud instead, and further YouTube requests pause for 10 minutes (see [Troubleshooting](#troubleshooting)).
 - Passes the audio through without re-encoding when the source is Opus (as on YouTube), so there is no quality loss. Other sources are encoded at the voice channel's bitrate.
 - Per-server queue with a playback loop; the queue and player state are kept in memory.
 - Slash-command interface (`/play`, `/skip`, `/queue`, `/clear`, `/stop`). No privileged gateway intents are required.
@@ -265,6 +266,8 @@ The `HEROKU_API_KEY` and `HEROKU_APP_NAME` secrets can stay repository secrets, 
 ## Troubleshooting
 
 **YouTube: "Sign in to confirm you're not a bot".**
+When YouTube shows this check, the bot stops contacting YouTube for 10 minutes (a circuit breaker, logged once as a warning). In that time Spotify tracks, albums, playlists, artists and plain-text queries are played from SoundCloud instead: the first search result that is longer than 35 seconds, is not a 30-second preview and, when the duration is known (Spotify), is within 15 seconds of it. If SoundCloud has no suitable match the track is skipped. Direct YouTube links and YouTube channels are rejected or skipped, with one notice per server for each block window; SoundCloud links keep working and the queue is not cleared. After 10 minutes YouTube is tried again. To make YouTube work again, refresh the cookies as described below.
+
 YouTube often blocks data-center IP addresses, including Heroku's. Export your browser cookies to a `cookies.txt` file in Netscape format while logged in to YouTube (for example with the "Get cookies.txt LOCALLY" extension) and paste the entire file contents into the `YTDLP_COOKIES` variable. Use a dedicated throwaway account: the cookies grant access to the account, so treat them like a password and never commit them. Cookies expire over time; export them again when that happens.
 
 Web forms (such as the Heroku Dashboard) can turn the tabs in `cookies.txt` into spaces or change the newlines, which breaks the file. The bot repairs the common cases, but the reliable way is to set `YTDLP_COOKIES_B64` instead, which holds the base64-encoded file and survives any form:
