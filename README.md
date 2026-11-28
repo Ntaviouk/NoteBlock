@@ -4,7 +4,6 @@
 
 <p align="center">A self-hosted Discord music bot for YouTube, SoundCloud and Spotify, controlled with slash commands.</p>
 
-<!-- Replace Ntaviouk/NoteBlock with your GitHub repository path in the CI/CD badge below. -->
 <p align="center">
   <a href="https://github.com/Ntaviouk/NoteBlock/actions/workflows/deploy.yml"><img src="https://github.com/Ntaviouk/NoteBlock/actions/workflows/deploy.yml/badge.svg" alt="CI/CD status"></a>
   <img src="https://img.shields.io/badge/python-3.11%2B-3776AB?logo=python&logoColor=white" alt="Python 3.11+">
