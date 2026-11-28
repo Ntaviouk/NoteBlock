@@ -228,7 +228,7 @@ The workflow **CI/CD** (`.github/workflows/deploy.yml`) runs on pushes to `main`
 5. Import check: `python -c "import noteblock.bot, noteblock.player, noteblock.sources"`.
 6. `docker build -t noteblock .`
 
-**`deploy` job** (runs after `check` passes, and only for pushes or manual dispatch on `main`, never for pull requests):
+**`deploy` job** (runs after `check` passes, and only for pushes or manual dispatch on `main`, never for pull requests). It uses the `production` environment, so it waits for manual approval before it starts (see [Manual deploy approval](#manual-deploy-approval)). Once approved:
 
 1. Verify that `HEROKU_API_KEY` and `HEROKU_APP_NAME` are set; fail with an error message otherwise.
 2. Check out the repository with full history.
@@ -236,6 +236,23 @@ The workflow **CI/CD** (`.github/workflows/deploy.yml`) runs on pushes to `main`
 4. `heroku stack:set container -a "$HEROKU_APP_NAME"`
 5. Force-push `HEAD` to the `main` branch of the Heroku git remote, which triggers the container build.
 6. `heroku ps:scale worker=1`, so the worker starts automatically.
+
+#### Manual deploy approval
+
+The `deploy` job targets the GitHub environment `production`. When that environment has required reviewers, the job pauses after `check` passes and does nothing until a reviewer approves it.
+
+Setup (once):
+
+1. In the GitHub repository open **Settings → Environments → New environment** and name it `production`.
+2. Enable **Required reviewers**, add yourself (or whoever may approve deploys) and save.
+3. Optional: under **Deployment branches and tags**, restrict deployments to the `main` branch.
+
+To deploy:
+
+1. Open **Actions** and select the workflow run.
+2. Click **Review deployments**, check `production` and click **Approve and deploy**.
+
+The `HEROKU_API_KEY` and `HEROKU_APP_NAME` secrets can stay repository secrets, because environment jobs can read them. You can also move them into the `production` environment secrets if you want them available only to approved deploys.
 
 ### GitHub secrets
 
