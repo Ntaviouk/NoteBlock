@@ -36,6 +36,7 @@
 - Per-server queue with a playback loop; the queue and player state are kept in memory.
 - Slash-command interface (`/play`, `/skip`, `/queue`, `/clear`, `/stop`). No privileged gateway intents are required.
 - Adds up to 100 tracks from a single album or playlist link.
+- Artist links queue that artist's top 10 tracks: a Spotify artist, a SoundCloud user (their 10 popular tracks) or a YouTube channel (its 10 most popular videos).
 - Disconnects automatically after 5 minutes with an empty queue, or when no humans are left in the voice channel.
 - Sets its own avatar from `assets/logo.png` on startup if the bot account has none.
 - Ships with a `Dockerfile`, a Heroku manifest and a GitHub Actions workflow for checks and deployment.
@@ -44,7 +45,7 @@
 
 | Command | Description |
 |---|---|
-| `/play <link or query>` | Adds a track, album or playlist to the queue. You must be in a voice channel. The bot joins it and starts playback. |
+| `/play <link or query>` | Adds a track, album, playlist or an artist's top 10 tracks to the queue. You must be in a voice channel. The bot joins it and starts playback. |
 | `/skip` | Skips the current track. |
 | `/queue` | Shows the current track and the first 10 tracks in the queue. |
 | `/clear` | Removes all upcoming tracks from the queue. The current track keeps playing. |
@@ -59,11 +60,15 @@ All commands are guild-only (they are not available in DMs). The bot's reply mes
 | YouTube (videos, `music.youtube.com`, playlists) and SoundCloud links | Resolved and streamed through yt-dlp. A `watch?v=...&list=...` link adds only that video; a `/playlist?list=...` link adds the playlist. |
 | Plain-text query | Searched on Spotify first when `SPOTIFY_CLIENT_ID` and `SPOTIFY_CLIENT_SECRET` are set; the first match is then played via YouTube like a Spotify link. If Spotify is not configured, finds nothing or fails, the first YouTube search result is used. |
 | Spotify tracks, albums and playlists | Spotify does not allow audio streaming, so the bot reads the artist and title from Spotify and searches YouTube for "artist + title". The match is not always exact. |
+| Spotify artist (`open.spotify.com/artist/...`) | Queues the artist's top 10 tracks, played via YouTube like other Spotify links. |
+| SoundCloud artist (`soundcloud.com/<user>`, `/<user>/tracks` or `/<user>/popular-tracks`) | Queues the user's 10 popular tracks (the "Popular tracks" list of their profile). If that list can't be fetched, their 10 newest tracks are used. Track links (`/<user>/<track>`) and sets still work as before. |
+| YouTube channel (`youtube.com/@handle`, `/channel/UC...`, `/c/...` or `/user/...`, optionally with `/videos` or `/featured`) | Queues the channel's 10 most popular videos (YouTube's "Popular videos" list). If that list isn't available, the 10 latest videos from the Videos tab are used. Other channel tabs (playlists, shorts, ...) are handled by yt-dlp as before. |
 
 Spotify details:
 
 - Single tracks work without any API keys.
 - Albums and playlists require `SPOTIFY_CLIENT_ID` and `SPOTIFY_CLIENT_SECRET`. Create credentials at <https://developer.spotify.com/dashboard>.
+- Artist links first read the top tracks from Spotify's embed page, which needs no API keys. If that fails and keys are set, the API's top tracks are used. Spotify has restricted that endpoint for development-mode apps, so the bot then falls back to searching for the artist's tracks, which is not strictly a popularity ranking. Without keys, an artist link whose embed page can't be read is rejected.
 
 Audio quality:
 
@@ -72,7 +77,7 @@ Audio quality:
 
 Limits and behavior:
 
-- A single link adds at most 100 tracks.
+- A single link adds at most 100 tracks; an artist link adds at most 10.
 - The bot leaves the voice channel when the queue has been empty for 5 minutes, or when no one else is left in the channel.
 - If the bot is already playing in one voice channel, it will not move to another channel until playback finishes.
 
