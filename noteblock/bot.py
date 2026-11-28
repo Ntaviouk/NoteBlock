@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import logging
 import os
 from pathlib import Path
@@ -132,7 +131,7 @@ class Music(commands.Cog):
                 await channel.connect(self_deaf=True, timeout=20)
             elif vc.channel != channel:
                 await vc.move_to(channel)
-        except (discord.ClientException, asyncio.TimeoutError) as e:
+        except (discord.ClientException, TimeoutError) as e:
             log.warning("Voice connect failed: %s", e)
             await interaction.followup.send(
                 "❌ Не можу підключитися до голосового каналу. Перевір мої права (Connect/Speak)."
