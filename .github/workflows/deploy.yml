@@ -33,8 +33,30 @@ jobs:
       - name: Import check
         run: python -c "import noteblock.bot, noteblock.player, noteblock.sources"
 
+      - name: Check PO token provider versions match
+        run: |
+          plugin=$(sed -n 's/^bgutil-ytdlp-pot-provider==\([0-9.]*\).*/\1/p' requirements.txt)
+          server=$(sed -n 's/^ARG BGUTIL_VERSION=\([0-9.]*\).*/\1/p' Dockerfile)
+          echo "plugin (requirements.txt): ${plugin:-<not found>}, server (Dockerfile): ${server:-<not found>}"
+          if [ -z "$plugin" ] || [ "$plugin" != "$server" ]; then
+            echo "::error::bgutil-ytdlp-pot-provider in requirements.txt and BGUTIL_VERSION in the Dockerfile must be the same version."
+            exit 1
+          fi
+
       - name: Build Docker image
         run: docker build -t noteblock .
+
+      # The entrypoint starts the provider, waits for it and then runs the given command instead
+      # of the bot, so this checks the exact startup path of the container (no secrets needed).
+      - name: Smoke test PO token provider
+        run: |
+          docker run --rm noteblock sh /app/docker-entrypoint.sh python -c 'import logging, sys; logging.basicConfig(level=logging.INFO); from noteblock import sources; sys.exit(0 if sources.check_pot_provider() else 1)'
+
+      # Needs YouTube to be reachable from the runner, so it only reports (never fails the build).
+      - name: Smoke test PO token generation (informational)
+        continue-on-error: true
+        run: |
+          docker run --rm noteblock sh /app/docker-entrypoint.sh python -c 'import json, urllib.request as u; r = u.Request("http://127.0.0.1:4416/get_pot", json.dumps({"content_binding": "smoke-test"}).encode(), {"Content-Type": "application/json"}); print("PO token length:", len(json.load(u.urlopen(r, timeout=60))["poToken"]))'
 
   deploy:
     needs: check

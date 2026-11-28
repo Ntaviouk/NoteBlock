@@ -245,6 +245,7 @@ def main() -> None:
     if not token:
         raise SystemExit("DISCORD_TOKEN is not set (see .env.example)")
     sources.load_cookies()  # logs whether YouTube cookies were found
+    sources.check_pot_provider()  # logs whether the PO token provider answers
     NoteBlock().run(token, log_handler=None)
 
 

@@ -2,6 +2,9 @@ discord.py[voice]>=2.6.4
 # davey 0.2.0 never marks the DAVE session ready -> bots are silent in E2EE voice channels
 davey==0.1.7
 yt-dlp[default]>=2025.11.12
+# YouTube PO tokens, fetched from the provider server that runs next to the bot (see Dockerfile);
+# keep equal to ARG BGUTIL_VERSION there
+bgutil-ytdlp-pot-provider==2.0.2
 spotipy>=2.25.1
 aiohttp>=3.10
 python-dotenv>=1.0

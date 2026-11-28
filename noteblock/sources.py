@@ -15,6 +15,7 @@ import shutil
 import tempfile
 import threading
 import time
+import urllib.request
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
@@ -34,6 +35,12 @@ STREAM_URL_TTL = 5 * 60  # seconds a resolved stream URL is trusted before re-ex
 # Prefer Opus so the player can remux it as-is instead of re-encoding. Shared by the extraction
 # (Track.resolve) and the yt-dlp download process so both pick the same format.
 AUDIO_FORMAT = "bestaudio[acodec=opus]/bestaudio/best"
+# YouTube player clients used when a PO token provider is configured (YTDLP_PLAYER_CLIENTS
+# overrides them). "default" is whatever yt-dlp currently picks for the session (with cookies:
+# tv_samsung, web_embedded, web). Several of those need a GVS PO token, which the provider now
+# supplies, and tv_samsung needs none, so it keeps working if the provider is down. mweb is the
+# client yt-dlp's PO Token Guide recommends for PO tokens; it works with account cookies.
+POT_PLAYER_CLIENTS = ("default", "mweb")
 
 YOUTUBE_HOSTS = {"youtube.com", "m.youtube.com", "music.youtube.com", "youtu.be"}
 SOUNDCLOUD_HOSTS = {"soundcloud.com", "m.soundcloud.com", "on.soundcloud.com"}
@@ -212,6 +219,65 @@ def private_cookie_copy(directory: str) -> str | None:
     return copy
 
 
+def pot_provider_url() -> str | None:
+    """Base URL of the bgutil PO token provider (``POT_PROVIDER_URL``), None if not configured."""
+    return (os.getenv("POT_PROVIDER_URL") or "").strip().rstrip("/") or None
+
+
+def _player_clients() -> list[str]:
+    configured = os.getenv("YTDLP_PLAYER_CLIENTS") or ""
+    return [c for c in re.split(r"[\s,]+", configured) if c] or list(POT_PLAYER_CLIENTS)
+
+
+def youtube_extractor_args() -> dict[str, dict[str, list[str]]]:
+    """yt-dlp ``extractor_args`` that route YouTube through the PO token provider.
+
+    Empty (yt-dlp's own defaults) when no provider is configured.
+    """
+    url = pot_provider_url()
+    if not url:
+        return {}
+    return {
+        "youtube": {"player_client": _player_clients()},
+        "youtubepot-bgutilhttp": {"base_url": [url]},
+    }
+
+
+_pot_warned = False  # the "provider unreachable" warning is logged once
+
+
+def check_pot_provider(timeout: float = 3.0, *, quiet: bool = False) -> bool | None:
+    """Ping the PO token provider and log the result; None if none is configured.
+
+    Blocking (a short HTTP request): call it before the event loop starts or from a thread.
+    Logs at INFO when the provider answers (not with ``quiet``) and, once until it answers again,
+    at WARNING when it doesn't.
+    """
+    global _pot_warned
+    url = pot_provider_url()
+    if not url:
+        if not quiet:
+            log.info("PO token provider not configured (POT_PROVIDER_URL is empty)")
+        return None
+    try:
+        with urllib.request.urlopen(f"{url}/ping", timeout=timeout) as resp:
+            version = json.load(resp).get("version", "?")
+    except (OSError, ValueError, AttributeError) as e:  # URLError/timeouts are OSErrors
+        if not _pot_warned:
+            _pot_warned = True
+            log.warning(
+                "PO token provider at %s is not reachable (%s); YouTube extraction continues "
+                "with the clients that need no PO token, which may be blocked",
+                url,
+                e,
+            )
+        return False
+    _pot_warned = False  # warn again if it goes down later
+    if not quiet:
+        log.info("PO token provider reachable at %s (bgutil %s)", url, version)
+    return True
+
+
 def ytdlp_cli_args(cookies: str | None = None) -> list[str]:
     """Arguments for ``python -m yt_dlp`` that make it stream the best audio track to stdout.
 
@@ -229,6 +295,10 @@ def ytdlp_cli_args(cookies: str | None = None) -> list[str]:
     ]
     if cookies:
         args += ["--cookies", cookies]
+    for ie_key, ie_args in youtube_extractor_args().items():
+        # Only matters when yt-dlp has to extract by itself (no info file); same as in-process.
+        for name, values in ie_args.items():
+            args += ["--extractor-args", f"{ie_key}:{name}={','.join(values)}"]
     return args
 
 
@@ -260,6 +330,8 @@ def _ydl_opts(*, flat: bool, limit: int = MAX_PLAYLIST_TRACKS) -> dict:
         opts["playlistend"] = limit
     if cookies := _cookie_file():
         opts["cookiefile"] = cookies
+    if extractor_args := youtube_extractor_args():
+        opts["extractor_args"] = extractor_args
     return opts
 
 
@@ -303,6 +375,9 @@ async def _extract(
         info = await asyncio.to_thread(run)
     except yt_dlp.utils.DownloadError as e:
         msg = _short_error(e)
+        if is_youtube_query(query):
+            # yt-dlp's own warnings are silenced; explain a likely cause of the failure instead.
+            await asyncio.to_thread(check_pot_provider, quiet=True)
         if BOT_CHECK_RE.search(msg):
             video = YOUTUBE_ERROR_ID_RE.search(msg)
             _block_youtube(video.group(1) if video else "?")
