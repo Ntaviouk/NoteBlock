@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import html
+import json
 import logging
 import os
 import re
@@ -27,11 +28,22 @@ SPOTIFY_HOSTS = {"open.spotify.com", "spotify.link"}
 SPOTIFY_RE = re.compile(
     r"open\.spotify\.com/(?:intl-[\w-]+/)?(track|album|playlist)/([A-Za-z0-9]+)"
 )
-META_RE = re.compile(r'<meta\s+property="og:(title|description)"\s+content="([^"]*)"')
+META_TAG_RE = re.compile(r"<meta\s+([^>]*?)/?>", re.IGNORECASE)
+META_ATTR_RE = re.compile(r"""([\w:-]+)\s*=\s*(?:"([^"]*)"|'([^']*)')""")
+NEXT_DATA_RE = re.compile(
+    r'<script[^>]*\bid="__NEXT_DATA__"[^>]*>(.*?)</script>', re.DOTALL | re.IGNORECASE
+)
+TITLE_TAG_RE = re.compile(r"<title[^>]*>(.*?)</title>", re.DOTALL | re.IGNORECASE)
+# "Song - Song, Lyrics, and Music Video by Artist | Spotify" / "Song - song and lyrics by Artist"
+TITLE_PARSE_RE = re.compile(
+    r"^(.+?) - (?:song|single)\b.*?\bby (.+?)\s*\|\s*Spotify$", re.IGNORECASE
+)
 USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/131.0 Safari/537.36"
 )
+# Spotify serves full OpenGraph tags on the main page only to link-preview crawlers.
+BOT_USER_AGENT = "Mozilla/5.0 (compatible; Discordbot/2.0; +https://discordapp.com)"
 
 
 class SourceError(Exception):
@@ -202,7 +214,7 @@ class SpotifyResolver:
                 log.warning("Spotify API error: %s", e)
                 raise SourceError("Spotify returned no data (private playlist?).") from e
         elif kind == "track":
-            items = [await self._scrape_track(url, session)]
+            items = [await self._scrape_track(url, sid, session)]
         else:
             raise SourceError(
                 "Spotify albums and playlists need SPOTIFY_CLIENT_ID and "
@@ -259,19 +271,87 @@ class SpotifyResolver:
         return result
 
     @staticmethod
-    async def _scrape_track(url: str, session: aiohttp.ClientSession):
-        """Fallback without API keys: read the public page's OpenGraph tags."""
-        async with session.get(url, headers={"User-Agent": USER_AGENT}) as resp:
-            if resp.status != 200:
-                raise SourceError("Couldn't open the Spotify page.")
-            page = await resp.text()
-        meta = {k: html.unescape(v) for k, v in META_RE.findall(page)}
-        name = meta.get("title")
+    async def _fetch_page(session: aiohttp.ClientSession, url: str, user_agent: str) -> str | None:
+        try:
+            async with session.get(url, headers={"User-Agent": user_agent}) as resp:
+                if resp.status != 200:
+                    return None
+                return await resp.text()
+        except (TimeoutError, aiohttp.ClientError) as e:
+            log.warning("Spotify page fetch failed (%s): %s", url, e)
+            return None
+
+    @staticmethod
+    def _parse_embed(page: str) -> tuple[str, str, int | None] | None:
+        """The embed page carries the track as JSON in __NEXT_DATA__."""
+        m = NEXT_DATA_RE.search(page)
+        if not m:
+            return None
+        try:
+            data = json.loads(m.group(1))
+            entity = data["props"]["pageProps"]["state"]["data"]["entity"]
+        except (ValueError, KeyError, TypeError):
+            return None
+        if not isinstance(entity, dict):
+            return None
+        name = str(entity.get("name") or entity.get("title") or "").strip()
         if not name:
+            return None
+        artists = entity.get("artists")
+        names = [
+            str(a["name"]).strip()
+            for a in (artists if isinstance(artists, list) else [])
+            if isinstance(a, dict) and a.get("name")
+        ]
+        duration_ms = _int(entity.get("duration"))
+        return ", ".join(names), name, duration_ms // 1000 if duration_ms else None
+
+    @staticmethod
+    def _parse_main(page: str) -> tuple[str, str, int | None] | None:
+        """The main page has OpenGraph/music meta tags and a descriptive <title>."""
+        meta: dict[str, str] = {}
+        for tag in META_TAG_RE.findall(page):
+            attrs = {k.lower(): html.unescape(a or b) for k, a, b in META_ATTR_RE.findall(tag)}
+            key = attrs.get("property") or attrs.get("name")
+            if key and "content" in attrs:
+                meta.setdefault(key.lower(), attrs["content"])
+
+        name = meta.get("og:title", "").strip()
+        artist = meta.get("music:musician_description", "").strip()
+        if not artist:
+            # og:description looks like "Artist · Album · Song · 2021"
+            artist = meta.get("og:description", "").split(" · ")[0].strip()
+        if not name or not artist:
+            t = TITLE_TAG_RE.search(page)
+            parsed = TITLE_PARSE_RE.match(html.unescape(t.group(1)).strip()) if t else None
+            if parsed:
+                name = name or parsed.group(1).strip()
+                artist = artist or parsed.group(2).strip()
+        if not name:
+            return None
+        duration = _int(meta.get("music:duration"))
+        return artist, name, duration or None
+
+    @staticmethod
+    async def _scrape_track(url: str, sid: str, session: aiohttp.ClientSession):
+        """Fallback without API keys: read the embed page, then the public page's tags."""
+        embed = await SpotifyResolver._fetch_page(
+            session, f"https://open.spotify.com/embed/track/{sid}", USER_AGENT
+        )
+        found = SpotifyResolver._parse_embed(embed) if embed else None
+        opened = embed is not None
+        if not found:
+            main = await SpotifyResolver._fetch_page(
+                session, f"https://open.spotify.com/track/{sid}", BOT_USER_AGENT
+            )
+            opened = opened or main is not None
+            found = SpotifyResolver._parse_main(main) if main else None
+        if not found:
+            if not opened:
+                raise SourceError("Couldn't open the Spotify page.")
             raise SourceError("Couldn't read the track title from Spotify.")
-        # og:description looks like "Artist · Album · Song · 2021"
-        artist = meta.get("description", "").split(" · ")[0].strip()
-        return artist, name, None, url
+        artist, name, duration = found
+        return artist, name, duration, url
 
 
 # --------------------------------------------------------------------------- entry point
