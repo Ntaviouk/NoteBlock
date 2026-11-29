@@ -696,10 +696,13 @@ class SpotifyResolver:
         self.sp = None
         if client_id and client_secret:
             import spotipy
+            from spotipy.cache_handler import MemoryCacheHandler
             from spotipy.oauth2 import SpotifyClientCredentials
 
             self.sp = spotipy.Spotify(
-                auth_manager=SpotifyClientCredentials(client_id, client_secret),
+                auth_manager=SpotifyClientCredentials(
+                    client_id, client_secret, cache_handler=MemoryCacheHandler()
+                ),
                 requests_timeout=10,
             )
 
