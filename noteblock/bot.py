@@ -26,6 +26,8 @@ from .filters import (
 )
 from .panel import PlayerControls
 from .player import EMBED_COLOR, GuildPlayer, fmt_duration, loading_text, track_link
+from .radio import LIST_SIZE, RadioBrowser, RadioError
+from .radio_ui import RadioControls
 
 log = logging.getLogger("noteblock")
 
@@ -42,6 +44,7 @@ class NoteBlock(commands.Bot):
         )
         self.players: dict[int, GuildPlayer] = {}
         self.http_session: aiohttp.ClientSession | None = None
+        self.radio_browser = RadioBrowser(None)  # gets the shared session in setup_hook
         self.spotify = sources.SpotifyResolver(
             os.getenv("SPOTIFY_CLIENT_ID"), os.getenv("SPOTIFY_CLIENT_SECRET")
         )
@@ -52,7 +55,9 @@ class NoteBlock(commands.Bot):
             timeout=aiohttp.ClientTimeout(total=15),
             connector=aiohttp.TCPConnector(ssl=ssl_ctx),
         )
+        self.radio_browser.session = self.http_session
         self.add_view(PlayerControls())  # the panel buttons keep working across restarts
+        self.add_view(RadioControls())
         await self.add_cog(Music(self))
 
         dev_guild = os.getenv("DEV_GUILD_ID")
@@ -163,6 +168,7 @@ class Music(commands.Cog):
             return
 
         player = self._player(interaction)
+        await player.exit_radio()  # /play brings the queue back
         was_idle = player.current is None and player.queue.empty()
         for t in tracks:
             t.requester = member.mention
@@ -196,8 +202,21 @@ class Music(commands.Cog):
     @app_commands.guild_only()
     async def skip(self, interaction: discord.Interaction) -> None:
         player = self.bot.players.get(interaction.guild_id)
-        if player is None or player.current is None:
+        if player is None or not player.busy:
             await interaction.response.send_message("Nothing is playing right now.", ephemeral=True)
+            return
+        if player.radio_on:
+            await interaction.response.defer()  # another station may take a moment
+            try:
+                station = await player.radio.next()
+            except RadioError as e:
+                await interaction.followup.send(f"{e}", ephemeral=True)
+                return
+            if station is None:
+                await interaction.followup.send("No working station found.", ephemeral=True)
+                return
+            name = discord.utils.escape_markdown(station.name)
+            await interaction.followup.send(f"Next station: {name}", suppress_embeds=True)
             return
         skipped = player.skip()
         title = track_link(skipped) if skipped else "track"
@@ -207,7 +226,7 @@ class Music(commands.Cog):
     @app_commands.guild_only()
     async def pause(self, interaction: discord.Interaction) -> None:
         player = self.bot.players.get(interaction.guild_id)
-        if player is None or player.current is None:
+        if player is None or not player.busy:
             await interaction.response.send_message("Nothing is playing right now.", ephemeral=True)
             return
         if not await player.pause():
@@ -219,7 +238,7 @@ class Music(commands.Cog):
     @app_commands.guild_only()
     async def resume(self, interaction: discord.Interaction) -> None:
         player = self.bot.players.get(interaction.guild_id)
-        if player is None or player.current is None:
+        if player is None or not player.busy:
             await interaction.response.send_message("Nothing is playing right now.", ephemeral=True)
             return
         if not await player.resume():
@@ -233,10 +252,19 @@ class Music(commands.Cog):
     @app_commands.guild_only()
     async def previous(self, interaction: discord.Interaction) -> None:
         player = self.bot.players.get(interaction.guild_id)
-        if player is None or player.current is None:
+        if player is None or not player.busy:
             await interaction.response.send_message("Nothing is playing right now.", ephemeral=True)
             return
         await interaction.response.defer()  # going back may need a moment
+        if player.radio_on:
+            if player.radio.cursor <= 0:
+                await interaction.followup.send("No earlier station.", ephemeral=True)
+            elif (station := await player.radio.previous()) is None:
+                await interaction.followup.send("Couldn't play that station.", ephemeral=True)
+            else:
+                name = discord.utils.escape_markdown(station.name)
+                await interaction.followup.send(f"Back to: {name}", suppress_embeds=True)
+            return
         track = await player.previous()
         if track is None:
             await interaction.followup.send("Nothing is playing right now.", ephemeral=True)
@@ -247,11 +275,14 @@ class Music(commands.Cog):
     @app_commands.guild_only()
     async def queue(self, interaction: discord.Interaction) -> None:
         player = self.bot.players.get(interaction.guild_id)
-        if player is None or (player.current is None and player.queue.empty()):
+        if player is None or (not player.busy and player.queue.empty()):
             await interaction.response.send_message("The queue is empty.", ephemeral=True)
             return
         embed = discord.Embed(title="Queue", color=EMBED_COLOR)
-        if player.current:
+        if player.radio_on and player.radio.current:
+            name = discord.utils.escape_markdown(player.radio.current.name)
+            embed.add_field(name="Radio", value=f"{name} (the queue is on hold)", inline=False)
+        elif player.current:
             embed.add_field(name="Now playing", value=track_link(player.current), inline=False)
         upcoming = player.upcoming
         if upcoming:
@@ -287,6 +318,81 @@ class Music(commands.Cog):
         elif interaction.guild.voice_client:
             await interaction.guild.voice_client.disconnect(force=True)
         await interaction.response.send_message("Stopped. Bye!")
+
+    # ------------------------------------------------------------------ /radio
+
+    @app_commands.command(name="radio", description="Play an internet radio station")
+    @app_commands.describe(
+        query="Station name to search for (empty = a random popular station)",
+        country="Country code (UA) or name",
+        genre="Genre or tag, e.g. jazz",
+    )
+    @app_commands.guild_only()
+    async def radio(
+        self,
+        interaction: discord.Interaction,
+        query: str | None = None,
+        country: str | None = None,
+        genre: str | None = None,
+    ) -> None:
+        member = interaction.user
+        if not isinstance(member, discord.Member) or not member.voice or not member.voice.channel:
+            await interaction.response.send_message("Join a voice channel first.", ephemeral=True)
+            return
+        channel = member.voice.channel
+        vc = interaction.guild.voice_client
+        if isinstance(vc, discord.VoiceClient) and vc.channel != channel and vc.is_playing():
+            await interaction.response.send_message(
+                f"I'm already playing in {vc.channel.mention}. Join that channel.",
+                ephemeral=True,
+            )
+            return
+
+        await interaction.response.defer(thinking=True)
+        criteria = {"name": query or "", "tag": genre or "", "country": country or ""}
+        criteria = {k: v.strip() for k, v in criteria.items() if v and v.strip()}
+        try:
+            if criteria:
+                stations = await self.bot.radio_browser.search(**criteria, limit=LIST_SIZE)
+            else:
+                stations = await self.bot.radio_browser.random_list()
+        except RadioError as e:
+            await interaction.followup.send(f"{e}")
+            return
+        if not stations:
+            await interaction.followup.send("No stations found.")
+            return
+
+        try:
+            if vc is None:
+                await channel.connect(self_deaf=True, timeout=20)
+            elif vc.channel != channel:
+                await vc.move_to(channel)
+        except (discord.ClientException, TimeoutError) as e:
+            log.warning("Voice connect failed: %s", e)
+            await interaction.followup.send(
+                "Can't connect to the voice channel. Check my permissions (Connect/Speak)."
+            )
+            return
+
+        player = self._player(interaction)
+        try:
+            reply = await interaction.followup.send("Tuning in...", wait=True)
+        except discord.HTTPException as e:
+            log.warning("Couldn't send the tuning message: %s", e)
+            reply = None
+        station = await player.get_radio().start(stations, criteria, stations[0], reply)
+        if station is None:
+            msg = "No working station found. Try again."
+            if reply is None:
+                await interaction.followup.send(msg)
+            else:
+                try:
+                    await reply.edit(content=msg)
+                except discord.HTTPException:
+                    await interaction.followup.send(msg)
+            if not player.busy and player.queue.empty():
+                await player.destroy()  # nothing to keep the voice connection for
 
     # ------------------------------------------------------------------ /filter
 

@@ -131,6 +131,8 @@ class PanelState:
     next_title: str | None = None
     show_next: bool = True  # False: no NEXT line at all (e.g. radio, final state)
     filter_text: str | None = None  # adds a FILTER line
+    status_note: str | None = None  # extra text on the STATUS row, e.g. "HIST  3/10"
+    fields: tuple[tuple[str, str], ...] = ()  # extra "LABEL  value" lines (e.g. radio TAGS)
     kind: str = "track"  # "track" or "radio", see HEADERS
     side: str = "A"
     paused: bool = False
@@ -164,6 +166,8 @@ def render_panel(state: PanelState) -> str:
     status_row = f"{'STATUS':<8}{status:<10}"
     if state.queue_len is not None:
         status_row += f"QUEUE  {state.queue_len}"
+    elif state.status_note:
+        status_row += state.status_note
     total = clock(state.duration) if state.duration else "--:--"
     times = clock(state.position) + total.rjust(bar_width - len(clock(state.position)))
 
@@ -180,6 +184,7 @@ def render_panel(state: PanelState) -> str:
         _line(),
         _line(status_row),
     ]
+    lines.extend(_field(label, value) for label, value in state.fields)
     if state.filter_text:
         lines.append(_field("FILTER", state.filter_text))
     if state.show_next:
@@ -212,11 +217,19 @@ class Panel:
     superseded) edits the message into a static record without them.
     """
 
-    def __init__(self, player: GuildPlayer, track: Track, side: str) -> None:
+    kind = "track"  # which buttons belong to this panel (see _guard)
+
+    def __init__(
+        self,
+        player: GuildPlayer,
+        track: Track | None,
+        side: str,
+        view: discord.ui.View | None = None,
+    ) -> None:
         self.player = player
         self.track = track
         self.side = side
-        self.view = PlayerControls()
+        self.view = view if view is not None else PlayerControls()
         self.message: discord.Message | discord.PartialMessage | None = None
         self.active = True
         self._frozen = 0.0  # position shown once the panel is no longer live
@@ -251,6 +264,14 @@ class Panel:
     def embed(self, state: PanelState | None = None) -> discord.Embed:
         return build_embed(state or self.state(), self.track)
 
+    def is_current(self) -> bool:
+        """Whether this panel shows what the player is playing right now."""
+        return self.track is self.player.current
+
+    def _show_view(self, state: PanelState) -> None:
+        """Bring the buttons in line with ``state`` (before every edit)."""
+        self.view.show(paused=state.paused)
+
     def attach(self, message: discord.Message | discord.WebhookMessage) -> None:
         """Adopt the posted message and start the updater.
 
@@ -261,12 +282,11 @@ class Panel:
         partial = getattr(channel, "get_partial_message", None)
         self.message = partial(message.id) if partial else message
         state = self.state()
-        self.view.show(paused=state.paused)
+        self._show_view(state)
         self._key = self._key_of(state)
         self._task = asyncio.create_task(self._run(), name=f"panel-{self.player.guild.id}")
 
-    @staticmethod
-    def _key_of(state: PanelState) -> tuple:
+    def _key_of(self, state: PanelState) -> tuple:
         return (render_panel(state), state.paused, state.final)
 
     async def _run(self) -> None:
@@ -284,7 +304,7 @@ class Panel:
             key = self._key_of(state)
             if key == self._key and not force:
                 return
-            self.view.show(paused=state.paused)
+            self._show_view(state)
             try:
                 await self.message.edit(embed=self.embed(state), view=self.view)
             except discord.HTTPException as e:  # deleted, or no permission any more
@@ -331,16 +351,28 @@ async def _strip(interaction: discord.Interaction, text: str) -> None:
         log.info("Can't strip the buttons: %s", e)
 
 
-async def _guard(interaction: discord.Interaction) -> GuildPlayer | None:
-    """The player this click may control, with the interaction acknowledged; else None."""
+async def _guard(
+    interaction: discord.Interaction, *, radio: bool = False, defer: bool = True
+) -> GuildPlayer | None:
+    """The player this click may control, with the interaction acknowledged; else None.
+
+    ``radio`` selects the radio panel's buttons; ``defer=False`` leaves the interaction open
+    (a modal must be its first response).
+    """
     players = getattr(interaction.client, "players", {})
     player = players.get(interaction.guild_id)
-    if player is None:
-        await _strip(interaction, "Nothing is playing.")
+    if player is None or (radio and not player.radio_on):
+        await _strip(interaction, "Radio is off." if radio else "Nothing is playing.")
         return None
     panel = player.panel
     message = interaction.message
-    if panel is None or panel.message is None or message is None or message.id != panel.message.id:
+    if (
+        panel is None
+        or panel.kind != ("radio" if radio else "track")
+        or panel.message is None
+        or message is None
+        or message.id != panel.message.id
+    ):
         await _strip(interaction, "This panel is no longer active.")
         return None
     vc = interaction.guild.voice_client if interaction.guild else None
@@ -351,7 +383,8 @@ async def _guard(interaction: discord.Interaction) -> GuildPlayer | None:
             "Join my voice channel to use the controls.", ephemeral=True
         )
         return None
-    await interaction.response.defer()  # the work below may take longer than 3 seconds
+    if defer:
+        await interaction.response.defer()  # the work below may take longer than 3 seconds
     return player
 
 

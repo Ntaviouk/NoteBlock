@@ -31,6 +31,7 @@ from .sources import (
 
 if TYPE_CHECKING:
     from .bot import NoteBlock
+    from .radio import RadioSession
 
 log = logging.getLogger(__name__)
 
@@ -55,6 +56,8 @@ class BufferedOpusAudio(discord.FFmpegOpusAudio):
     Call :meth:`prebuffer` before handing the source to the voice client. ``position`` counts the
     20 ms packets the voice client has taken, so it stands still while playback is paused.
     """
+
+    prebuffer_timeout = PREBUFFER_TIMEOUT  # seconds prebuffer() waits for the first second
 
     def _init_buffer(self, start: float, filters: FilterSet = NO_FILTERS) -> None:
         self.filters = filters  # what this source was built with (it can't change afterwards)
@@ -82,7 +85,7 @@ class BufferedOpusAudio(discord.FFmpegOpusAudio):
                 target=self._read_ahead, daemon=True, name=f"noteblock-readahead:{id(self):#x}"
             )
             self._reader.start()
-        self._ready.wait(PREBUFFER_TIMEOUT)
+        self._ready.wait(self.prebuffer_timeout)
         return self._packets > 0
 
     def _put(self, data: bytes) -> bool:
@@ -297,6 +300,10 @@ class GuildPlayer:
         # The latest "Now playing" panel: the only one with working buttons (see panel.py).
         self.panel: Panel | None = None
         self.filters = NO_FILTERS  # live audio filters of this session (see set_filters)
+        # Internet radio (see radio.py): while it is on, the loop below leaves the queue alone.
+        self.radio: RadioSession | None = None
+        self._music_ok = asyncio.Event()  # set while the queue may be played (radio is off)
+        self._music_ok.set()
         self._filter_dirty = False
         self._filter_task: asyncio.Task | None = None
         self._panels_shown = 0
@@ -315,8 +322,19 @@ class GuildPlayer:
     @property
     def position(self) -> float:
         """Seconds of the current track played so far (0 when nothing plays); frozen on pause."""
+        if self.radio_on:
+            return self.radio.elapsed
         source = self._source
         return source.position if self.current is not None and source is not None else 0.0
+
+    @property
+    def radio_on(self) -> bool:
+        return self.radio is not None and self.radio.running
+
+    @property
+    def busy(self) -> bool:
+        """Whether a track or a radio station is playing (or paused) right now."""
+        return self.current is not None or self.radio_on
 
     @property
     def filter_label(self) -> str | None:
@@ -518,7 +536,7 @@ class GuildPlayer:
     async def _refresh_panel(self) -> None:
         """Redraw the panel now (pause, resume, seek, previous)."""
         panel = self.panel
-        if panel is not None and panel.track is self.current:
+        if panel is not None and panel.is_current():
             await panel.refresh(force=True)
 
     async def _open(
@@ -585,13 +603,19 @@ class GuildPlayer:
     async def _loop(self) -> None:
         while not self._closed:
             self._next.clear()
+            await self._music_ok.wait()  # parked while the radio plays; the queue is kept
             try:
                 async with asyncio.timeout(IDLE_TIMEOUT):
                     track = await self.queue.get()
             except TimeoutError:
+                if self.radio_on:  # the radio started while the loop was waiting
+                    continue
                 await self._say("The queue is empty — leaving the channel.")
                 await self.destroy()
                 return
+            if self.radio_on:
+                self.queue.put_front(track)
+                continue
 
             vc = self.guild.voice_client
             if not isinstance(vc, discord.VoiceClient) or not vc.is_connected():
@@ -622,6 +646,10 @@ class GuildPlayer:
                 await self._announce(track, f"Couldn't play “{track.title}”. Skipping.", None)
                 continue
 
+            if self.radio_on:  # the radio took the voice client while the track was loading
+                await asyncio.to_thread(source.cleanup)
+                self.queue.put_front(track)
+                continue
             self.current, self._source = track, source
             try:
                 vc.play(source, after=self._after)
@@ -651,11 +679,15 @@ class GuildPlayer:
 
     def is_paused(self) -> bool:
         vc = self.guild.voice_client
+        if self.radio_on:
+            return isinstance(vc, discord.VoiceClient) and vc.is_paused()
         return self.current is not None and isinstance(vc, discord.VoiceClient) and vc.is_paused()
 
     async def pause(self) -> bool:
         """Pause playback; False if nothing is playing (or it is paused already)."""
         vc = self.guild.voice_client
+        if self.radio_on:
+            return await self.radio.pause()
         if self.current is None or not isinstance(vc, discord.VoiceClient) or not vc.is_playing():
             return False
         vc.pause()
@@ -665,6 +697,8 @@ class GuildPlayer:
     async def resume(self) -> bool:
         """Resume playback; False if it isn't paused."""
         vc = self.guild.voice_client
+        if self.radio_on:
+            return await self.radio.resume()
         if self.current is None or not isinstance(vc, discord.VoiceClient) or not vc.is_paused():
             return False
         vc.resume()
@@ -737,7 +771,9 @@ class GuildPlayer:
             if self._closed:
                 return
             self._drop_armed()  # re-armed with the new chain by _plan
-            if self.current is not None:
+            if self.radio_on:
+                await self.radio.restart_stream()
+            elif self.current is not None:
                 await self.restart_current(self.position)
             self._plan()
             if not self._filter_dirty:
@@ -761,10 +797,48 @@ class GuildPlayer:
         vc.stop()
         return earlier
 
+    # ------------------------------------------------------------------ radio
+
+    def get_radio(self) -> RadioSession:
+        if self.radio is None:
+            from .radio import RadioSession  # radio.py builds on this module
+
+            self.radio = RadioSession(self)
+        return self.radio
+
+    async def enter_radio(self) -> None:
+        """Hand the voice client to the radio: the playing track stops, the queue is kept."""
+        radio = self.get_radio()
+        self._drop_armed()
+        if self.panel is not None:
+            self._retire_panel("FINISHED")
+        self._music_ok.clear()
+        radio.running = True
+        vc = self.guild.voice_client
+        if self.current is not None and isinstance(vc, discord.VoiceClient):
+            vc.stop()
+            for _ in range(60):  # the loop notices the end and clears `current`
+                if self.current is None:
+                    break
+                await asyncio.sleep(0.05)
+
+    async def exit_radio(self, status: str = "STOPPED") -> None:
+        """Turn the radio off; the queue is played again."""
+        radio = self.radio
+        if radio is None or not radio.running:
+            return
+        self._retire_panel(status)  # while the elapsed time is still known
+        await radio.stop()
+        self._music_ok.set()
+
     async def destroy(self) -> None:
         if self._closed:
             return
         self._closed = True
+        if self.radio is not None:
+            self._retire_panel("STOPPED")
+            await self.radio.stop()
+            self._music_ok.set()
         if self._filter_task is not None and self._filter_task is not asyncio.current_task():
             self._filter_task.cancel()
         self.bot.players.pop(self.guild.id, None)
