@@ -43,6 +43,12 @@ jobs:
             exit 1
           fi
 
+      - name: Shell scripts (syntax and shellcheck)
+        run: |
+          scripts="docker-entrypoint.sh deploy/phone/*.sh deploy/phone/noteblock deploy/phone/termux/*"
+          for f in $scripts; do bash -n "$f"; done
+          shellcheck -x $scripts
+
       - name: Build Docker image
         run: docker build -t noteblock .
 
@@ -58,36 +64,23 @@ jobs:
         run: |
           docker run --rm noteblock sh /app/docker-entrypoint.sh python -c 'import json, urllib.request as u; r = u.Request("http://127.0.0.1:4416/get_pot", json.dumps({"content_binding": "smoke-test"}).encode(), {"Content-Type": "application/json"}); print("PO token length:", len(json.load(u.urlopen(r, timeout=60))["poToken"]))'
 
+  # After manual approval (required reviewers of the "production" environment) this publishes the
+  # approved commit as the "production" branch. The phone polls that branch and updates itself
+  # (see "Hosting on an Android phone" in the README). Don't add branch protection to "production":
+  # this job force-pushes it.
   deploy:
     needs: check
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     environment:
       name: production
-      url: https://dashboard.heroku.com/apps
-    env:
-      HEROKU_API_KEY: ${{ secrets.HEROKU_API_KEY }}
-      HEROKU_APP_NAME: ${{ secrets.HEROKU_APP_NAME }}
+      url: ${{ github.server_url }}/${{ github.repository }}/tree/production
     steps:
-      - name: Verify secrets
-        run: |
-          if [ -z "$HEROKU_API_KEY" ] || [ -z "$HEROKU_APP_NAME" ]; then
-            echo "::error::Missing secrets: set HEROKU_API_KEY and HEROKU_APP_NAME in Settings > Secrets and variables > Actions."
-            exit 1
-          fi
-
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
 
-      - name: Install Heroku CLI
-        run: curl -fsSL https://cli-assets.heroku.com/install.sh | sh
-
-      - name: Set stack to container
-        run: heroku stack:set container -a "$HEROKU_APP_NAME"
-
-      - name: Push to Heroku
-        run: git push --force "https://heroku:${HEROKU_API_KEY}@git.heroku.com/${HEROKU_APP_NAME}.git" HEAD:refs/heads/main
-
-      - name: Scale worker
-        run: heroku ps:scale worker=1 -a "$HEROKU_APP_NAME"
+      - name: Publish the approved commit to the production branch
+        run: git push origin HEAD:refs/heads/production --force
