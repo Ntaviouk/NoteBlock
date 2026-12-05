@@ -14,7 +14,7 @@ from discord import app_commands
 from discord.ext import commands
 from dotenv import load_dotenv
 
-from . import sources
+from . import cache, sources
 from .player import EMBED_COLOR, GuildPlayer, fmt_duration, loading_text, track_link
 
 log = logging.getLogger("noteblock")
@@ -244,6 +244,7 @@ def main() -> None:
     token = os.getenv("DISCORD_TOKEN")
     if not token:
         raise SystemExit("DISCORD_TOKEN is not set (see .env.example)")
+    cache.wipe_all()  # audio files an earlier run left behind
     sources.load_cookies()  # logs whether YouTube cookies were found
     sources.check_pot_provider()  # logs whether the PO token provider answers
     NoteBlock().run(token, log_handler=None)
