@@ -31,12 +31,16 @@ say "installed $PREFIX/bin/noteblock"
 put "$SRC/termux/boot" "$HOME/.termux/boot/00-noteblock" 755
 say "installed $HOME/.termux/boot/00-noteblock"
 
-install_service() { # install_service NAME RUN [FINISH]
+install_service() { # install_service NAME RUN [FINISH [CONTROL]]
     local name="$1" dir="$SVDIR/$1" new=0
     [ -d "$dir" ] || new=1
     mkdir -p "$dir/log"
     put "$SRC/termux/$2" "$dir/run" 755
     if [ -n "${3:-}" ]; then put "$SRC/termux/$3" "$dir/finish" 755; fi
+    if [ -n "${4:-}" ]; then # runit control/t and control/d: stop the bot's python directly (proot drops TERM)
+        put "$SRC/termux/$4" "$dir/control/t" 755
+        put "$SRC/termux/$4" "$dir/control/d" 755
+    fi
     put "$SRC/termux/log.run" "$dir/log/run" 755
     # A new bot service stays down until DISCORD_TOKEN is filled in (`noteblock start`).
     if [ "$new" = 1 ] && [ "$name" = noteblock ] && ! has_token; then
@@ -45,5 +49,5 @@ install_service() { # install_service NAME RUN [FINISH]
     say "installed service $name"
 }
 
-install_service noteblock noteblock.run noteblock.finish
+install_service noteblock noteblock.run noteblock.finish noteblock.control-t
 install_service noteblock-updater updater.run

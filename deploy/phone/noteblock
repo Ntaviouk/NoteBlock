@@ -28,7 +28,22 @@ rootfs() {
 env_file() { echo "$(rootfs)$APP/.env"; }
 in_debian() { proot-distro login "$DISTRO" --shared-tmp -- "$@"; }
 has_token() { grep -Eq "^DISCORD_TOKEN=[\"']?[^\"'[:space:]]" "$(env_file)" 2>/dev/null; }
+bot_pid() { sv status noteblock 2>/dev/null | sed -n 's/^run: [^(]*(pid \([0-9]*\)).*/\1/p'; }
 bot_running() { sv status noteblock 2>/dev/null | grep -q '^run:'; }
+
+# Restart the bot: TERM, and KILL after 30 s if it hangs (a plain `sv restart` can stay stuck in
+# "got TERM" because proot does not forward SIGTERM). Logs an ERROR if the supervised PID is unchanged.
+restart_bot() {
+    local before after
+    before=$(bot_pid)
+    sv -w 30 force-restart noteblock || log "WARNING: sv force-restart returned $?"
+    after=$(bot_pid)
+    if [ -n "$before" ] && [ "$before" = "$after" ]; then
+        log "ERROR: the bot did not restart (pid $before is unchanged)"
+        return 1
+    fi
+    return 0
+}
 
 # service-daemon (runsvdir) is not running until a Termux session has been opened after boot/install
 need_daemon() {
@@ -52,7 +67,7 @@ do_update() {
             bash "$(rootfs)$APP/deploy/phone/install-termux.sh" --quiet || log "WARNING: install-termux.sh failed"
             if bot_running; then
                 log "restarting the bot"
-                sv restart noteblock
+                restart_bot
             else
                 log "the bot is not running; not starting it"
             fi
@@ -113,14 +128,14 @@ cmd_start() {
 
 cmd_stop() { # until the next boot / `noteblock start`; the updater keeps running but won't start it
     need_daemon
-    sv down noteblock
+    sv -w 30 force-stop noteblock
 }
 
 cmd_restart() {
     need_daemon
     require_token
     rm -f "$SVDIR/noteblock/down"
-    sv restart noteblock
+    restart_bot
 }
 
 cmd_update() {

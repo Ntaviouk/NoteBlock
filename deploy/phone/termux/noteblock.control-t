@@ -1,0 +1,20 @@
+#!/data/data/com.termux/files/usr/bin/sh
+# runit control script (installed as control/t and control/d): runsv runs it instead of sending
+# SIGTERM when asked to stop or restart the service. proot does not forward SIGTERM to the guest,
+# so a plain TERM left the old bot running ("run: ... got TERM" forever). Here we TERM the bot's
+# python directly (found through the PID run-bot.sh recorded; PIDs inside proot are host PIDs):
+# discord.py shuts down cleanly and proot exits on its own.
+# Exit status is deliberately non-zero so that runsv ALSO sends TERM to proot (harmless).
+PREFIX="${PREFIX:-/data/data/com.termux/files/usr}"
+PATH="$PREFIX/bin:$PATH"
+export PATH
+
+base="$PREFIX/var/lib/proot-distro"
+for r in "$base/containers/debian/rootfs" "$base/installed-rootfs/debian"; do
+    if [ -d "$r/root" ]; then
+        pid=$(cat "$r/root/NoteBlock/.run/bot.pid" 2>/dev/null)
+        case "$pid" in '' | *[!0-9]*) ;; *) kill -TERM "$pid" 2>/dev/null ;; esac
+        break
+    fi
+done
+exit 1
