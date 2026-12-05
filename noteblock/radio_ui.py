@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING
 
 import discord
 
+from .interactions import SafeErrors, is_expired
 from .panel import PANEL_COLOR, Panel, PanelState, _guard, clean, render_panel
 from .radio import LIST_SIZE, RadioError
 
@@ -132,10 +133,12 @@ async def _reply(interaction: discord.Interaction, text: str) -> None:
     try:
         await interaction.followup.send(text, ephemeral=True)
     except discord.HTTPException as e:
+        if is_expired(e):
+            raise  # the view's on_error logs it as an expired interaction
         log.info("Can't answer the click: %s", e)
 
 
-class SearchModal(discord.ui.Modal, title="Search stations"):
+class SearchModal(SafeErrors, discord.ui.Modal, title="Search stations"):
     name = discord.ui.TextInput(
         label="Station name", required=False, max_length=60, placeholder="Radio Roks"
     )
@@ -174,11 +177,17 @@ class SearchModal(discord.ui.Modal, title="Search stations"):
         await _reply(interaction, f"{len(found)} stations found. Pick one from the list.")
 
     async def on_error(self, interaction: discord.Interaction, error: Exception) -> None:
-        log.exception("Radio search failed", exc_info=error)
-        await _reply(interaction, "Something went wrong during the search.")
+        if is_expired(error):
+            await super().on_error(interaction, error)
+            return
+        log.error("Radio search failed", exc_info=error)
+        try:
+            await _reply(interaction, "Something went wrong during the search.")
+        except discord.HTTPException:
+            pass  # the reply window closed as well
 
 
-class RadioControls(discord.ui.View):
+class RadioControls(SafeErrors, discord.ui.View):
     """Station buttons, dropdown and search. Persistent, like ``PlayerControls``."""
 
     def __init__(self) -> None:

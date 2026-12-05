@@ -18,6 +18,8 @@ from urllib.parse import urlparse
 
 import discord
 
+from .interactions import SafeErrors, is_expired
+
 if TYPE_CHECKING:
     from .player import GuildPlayer
     from .sources import Track
@@ -348,6 +350,8 @@ async def _strip(interaction: discord.Interaction, text: str) -> None:
         await interaction.response.edit_message(view=None)
         await interaction.followup.send(text, ephemeral=True)
     except discord.HTTPException as e:
+        if is_expired(e):
+            raise  # the view's on_error logs it as an expired interaction
         log.info("Can't strip the buttons: %s", e)
 
 
@@ -388,7 +392,7 @@ async def _guard(
     return player
 
 
-class PlayerControls(discord.ui.View):
+class PlayerControls(SafeErrors, discord.ui.View):
     """Transport buttons. Persistent: fixed custom ids, no timeout, registered once at startup."""
 
     def __init__(self) -> None:

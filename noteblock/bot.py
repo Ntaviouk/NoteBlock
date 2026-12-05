@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import os
+import random
 import ssl
 from pathlib import Path
 
@@ -24,12 +25,15 @@ from .filters import (
     TREBLE_RANGE,
     VAPORWAVE_RANGE,
 )
+from .interactions import SafeTree
 from .panel import PlayerControls
 from .player import EMBED_COLOR, GuildPlayer, fmt_duration, loading_text, track_link
 from .radio import LIST_SIZE, RadioBrowser, RadioError
 from .radio_ui import RadioControls
 
 log = logging.getLogger("noteblock")
+
+RECONNECT_MAX_DELAY = 15.0  # seconds; discord.py alone waits up to ~2 minutes
 
 LOGO = Path(__file__).resolve().parent.parent / "assets" / "logo.png"
 
@@ -39,6 +43,7 @@ class NoteBlock(commands.Bot):
         intents = discord.Intents.default()  # includes voice_states
         super().__init__(
             command_prefix=commands.when_mentioned,
+            tree_cls=SafeTree,
             intents=intents,
             activity=discord.Activity(type=discord.ActivityType.listening, name="/play"),
         )
@@ -494,6 +499,27 @@ class Music(commands.Cog):
         )
 
 
+def cap_reconnect_backoff(limit: float = RECONNECT_MAX_DELAY) -> None:
+    """Cap the wait between reconnect attempts of the gateway and the voice connection.
+
+    discord.py draws each wait from ``uniform(0, 2**n)`` seconds with n up to 10, so after a few
+    failed attempts of a network outage the bot can sit idle for a minute or more although the
+    network is back. There is no setting for this, so the ``ExponentialBackoff`` name that
+    ``discord.client`` (gateway) and ``discord.voice_state`` (voice) use is replaced with a
+    subclass that limits the delay. Nothing else of the library is touched.
+    """
+    from discord import client, voice_state
+    from discord.backoff import ExponentialBackoff
+
+    class CappedBackoff(ExponentialBackoff):
+        def delay(self):
+            wait = super().delay()
+            return wait if wait <= limit else random.uniform(limit / 2, limit)
+
+    client.ExponentialBackoff = CappedBackoff
+    voice_state.ExponentialBackoff = CappedBackoff
+
+
 def main() -> None:
     load_dotenv()
     discord.utils.setup_logging(level=logging.INFO)
@@ -503,6 +529,7 @@ def main() -> None:
     cache.wipe_all()  # audio files an earlier run left behind
     sources.load_cookies()  # logs whether YouTube cookies were found
     sources.check_pot_provider()  # logs whether the PO token provider answers
+    cap_reconnect_backoff()
     NoteBlock().run(token, log_handler=None)
 
 
