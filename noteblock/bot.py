@@ -15,6 +15,7 @@ from discord.ext import commands
 from dotenv import load_dotenv
 
 from . import cache, sources
+from .panel import PlayerControls
 from .player import EMBED_COLOR, GuildPlayer, fmt_duration, loading_text, track_link
 
 log = logging.getLogger("noteblock")
@@ -42,6 +43,7 @@ class NoteBlock(commands.Bot):
             timeout=aiohttp.ClientTimeout(total=15),
             connector=aiohttp.TCPConnector(ssl=ssl_ctx),
         )
+        self.add_view(PlayerControls())  # the panel buttons keep working across restarts
         await self.add_cog(Music(self))
 
         dev_guild = os.getenv("DEV_GUILD_ID")
@@ -191,6 +193,46 @@ class Music(commands.Cog):
         skipped = player.skip()
         title = track_link(skipped) if skipped else "track"
         await interaction.response.send_message(f"Skipped: {title}", suppress_embeds=True)
+
+    @app_commands.command(name="pause", description="Pause the current track")
+    @app_commands.guild_only()
+    async def pause(self, interaction: discord.Interaction) -> None:
+        player = self.bot.players.get(interaction.guild_id)
+        if player is None or player.current is None:
+            await interaction.response.send_message("Nothing is playing right now.", ephemeral=True)
+            return
+        if not await player.pause():
+            await interaction.response.send_message("Already paused.", ephemeral=True)
+            return
+        await interaction.response.send_message("Paused. Use /resume to continue.")
+
+    @app_commands.command(name="resume", description="Resume the paused track")
+    @app_commands.guild_only()
+    async def resume(self, interaction: discord.Interaction) -> None:
+        player = self.bot.players.get(interaction.guild_id)
+        if player is None or player.current is None:
+            await interaction.response.send_message("Nothing is playing right now.", ephemeral=True)
+            return
+        if not await player.resume():
+            await interaction.response.send_message("Not paused.", ephemeral=True)
+            return
+        await interaction.response.send_message("Resumed.")
+
+    @app_commands.command(
+        name="previous", description="Restart the current track, or go back to the previous one"
+    )
+    @app_commands.guild_only()
+    async def previous(self, interaction: discord.Interaction) -> None:
+        player = self.bot.players.get(interaction.guild_id)
+        if player is None or player.current is None:
+            await interaction.response.send_message("Nothing is playing right now.", ephemeral=True)
+            return
+        await interaction.response.defer()  # going back may need a moment
+        track = await player.previous()
+        if track is None:
+            await interaction.followup.send("Nothing is playing right now.", ephemeral=True)
+            return
+        await interaction.followup.send(f"Back to: {track_link(track)}", suppress_embeds=True)
 
     @app_commands.command(name="queue", description="Show the track queue")
     @app_commands.guild_only()

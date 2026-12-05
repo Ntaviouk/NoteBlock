@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING
 import discord
 
 from .cache import TrackCache, stop_process
+from .panel import Panel
 from .sources import (
     SourceError,
     Track,
@@ -280,6 +281,11 @@ class GuildPlayer:
         # pipe), so a skip or a track change only has to hand it to the voice client.
         self._armed: tuple[Track, BufferedOpusAudio] | None = None
         self._arming: tuple[Track, asyncio.Task] | None = None
+        # The latest "Now playing" panel: the only one with working buttons (see panel.py).
+        self.panel: Panel | None = None
+        self.filter_label: str | None = None  # shown as the panel's FILTER line when set
+        self._panels_shown = 0
+        self._panel_tasks: set[asyncio.Task] = set()  # panels being turned into static records
         self._blocked_notice = 0.0  # youtube_blocked_until() value the channel was told about
         # Look-ahead: the queue's head is resolved in the background while a track plays, and
         # its audio is downloaded into the cache (see _plan).
@@ -304,11 +310,20 @@ class GuildPlayer:
         self.queue.put_nowait(track)
         self._plan()
 
-    async def _say(self, content: str | None = None, *, embed: discord.Embed | None = None):
+    async def _say(
+        self,
+        content: str | None = None,
+        *,
+        embed: discord.Embed | None = None,
+        view: discord.ui.View | None = None,
+    ) -> discord.Message | None:
         try:
-            await self.channel.send(content, embed=embed, suppress_embeds=embed is None)
+            return await self.channel.send(
+                content, embed=embed, view=view, suppress_embeds=embed is None
+            )
         except discord.HTTPException:
             log.warning("Can't send messages in %s", self.channel)
+            return None
 
     def _after(self, error: Exception | None) -> None:
         if error:
@@ -425,17 +440,66 @@ class GuildPlayer:
             track.status_message = None
 
     async def _announce(
-        self, track: Track, content: str | None, embed: discord.Embed | None
-    ) -> None:
-        """Replace the track's "Loading…" reply with ``content``/``embed``, else send them."""
+        self,
+        track: Track,
+        content: str | None,
+        embed: discord.Embed | None,
+        view: discord.ui.View | None = None,
+    ) -> discord.Message | None:
+        """Replace the track's "Loading…" reply with ``content``/``embed``, else send them.
+
+        Returns the message that now shows them (None if nothing could be posted).
+        """
         message, track.status_message = track.status_message, None
         if message is not None:
             try:
-                await message.edit(content=content, embed=embed)
-                return
+                extra = {"view": view} if view is not None else {}
+                return await message.edit(content=content, embed=embed, **extra)
             except discord.HTTPException as e:  # deleted, or the interaction token expired
                 log.info("Can't edit the status message: %s", e)
-        await self._say(content, embed=embed)
+        return await self._say(content, embed=embed, view=view)
+
+    # ------------------------------------------------------------------ now playing panel
+
+    async def _show_panel(self, track: Track) -> None:
+        """Post the panel of the track that just started (in place of its "Loading…" reply)."""
+        if self.panel is not None:  # normally retired when the previous track ended
+            self._retire_panel("FINISHED")
+        panel = Panel(self, track, "AB"[self._panels_shown % 2])
+        self._panels_shown += 1
+        message = await self._announce(track, None, panel.embed(), panel.view)
+        if message is None or self._closed or self.current is not track:
+            panel.view.stop()
+            panel.stop_updates()
+            if message is not None:  # the track is already over: leave a static record
+                panel.message = message
+                self._spawn_finish(panel, "FINISHED")
+            return
+        panel.attach(message)
+        self.panel = panel
+
+    def _spawn_finish(self, panel: Panel, status: str) -> None:
+        task = asyncio.create_task(panel.finish(status), name=f"panel-final-{self.guild.id}")
+        self._panel_tasks.add(task)
+        task.add_done_callback(self._panel_tasks.discard)
+
+    def _retire_panel(self, status: str) -> None:
+        """Turn the latest panel into a static record (the edit happens in the background)."""
+        panel, self.panel = self.panel, None
+        if panel is not None:
+            panel.freeze(self.position)
+            panel.stop_updates()
+            self._spawn_finish(panel, status)
+
+    def forget_panel(self, panel: Panel) -> None:
+        if self.panel is panel:
+            self.panel = None
+
+    async def _refresh_panel(self) -> None:
+        """Redraw the panel now (pause, resume, seek, previous)."""
+        panel = self.panel
+        if panel is not None and panel.track is self.current:
+            await panel.refresh(force=True)
 
     async def _open(
         self, track: Track, vc: discord.VoiceClient, start: float = 0.0
@@ -541,28 +605,13 @@ class GuildPlayer:
                 continue
 
             self._plan()  # download what is next, prefetch its lookup
-            await self._announce(track, None, self.now_playing_embed())
+            await self._show_panel(track)
             await self._next.wait()
+            self._retire_panel("FINISHED")  # while the position is still known
             self.current = self._source = None
             if self._keep_history:
                 self.history.append(track)
             self._keep_history = True
-
-    def now_playing_embed(self) -> discord.Embed:
-        track = self.current
-        embed = discord.Embed(title="Now playing", color=EMBED_COLOR)
-        if track is None:
-            embed.description = "Nothing is playing."
-            return embed
-        embed.description = track_link(track)
-        embed.add_field(name="Duration", value=fmt_duration(track.duration))
-        if track.requester:
-            embed.add_field(name="Requested by", value=track.requester)
-        if self.queue.qsize():
-            embed.add_field(name="In queue", value=str(self.queue.qsize()))
-        if track.thumbnail:
-            embed.set_thumbnail(url=track.thumbnail)
-        return embed
 
     def skip(self) -> Track | None:
         vc = self.guild.voice_client
@@ -570,6 +619,28 @@ class GuildPlayer:
         if isinstance(vc, discord.VoiceClient) and (vc.is_playing() or vc.is_paused()):
             vc.stop()  # triggers _after -> the loop starts the next track (from its file)
         return skipped
+
+    def is_paused(self) -> bool:
+        vc = self.guild.voice_client
+        return self.current is not None and isinstance(vc, discord.VoiceClient) and vc.is_paused()
+
+    async def pause(self) -> bool:
+        """Pause playback; False if nothing is playing (or it is paused already)."""
+        vc = self.guild.voice_client
+        if self.current is None or not isinstance(vc, discord.VoiceClient) or not vc.is_playing():
+            return False
+        vc.pause()
+        await self._refresh_panel()
+        return True
+
+    async def resume(self) -> bool:
+        """Resume playback; False if it isn't paused."""
+        vc = self.guild.voice_client
+        if self.current is None or not isinstance(vc, discord.VoiceClient) or not vc.is_paused():
+            return False
+        vc.resume()
+        await self._refresh_panel()
+        return True
 
     async def restart_current(self, at_seconds: float = 0.0) -> bool:
         """Play the current track again from ``at_seconds`` without touching queue or history.
@@ -609,6 +680,7 @@ class GuildPlayer:
             if old is not None:
                 await asyncio.to_thread(old.cleanup)
             self._plan()
+            await self._refresh_panel()  # the position jumped
             return True
 
     async def previous(self) -> Track | None:
@@ -635,6 +707,9 @@ class GuildPlayer:
         self._closed = True
         self.bot.players.pop(self.guild.id, None)
         self.clear()
+        self._retire_panel("STOPPED")
+        if self._panel_tasks:
+            await asyncio.gather(*self._panel_tasks, return_exceptions=True)
         vc = self.guild.voice_client
         if vc is not None:
             await vc.disconnect(force=True)
