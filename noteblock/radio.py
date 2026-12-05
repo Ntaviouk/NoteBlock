@@ -1,0 +1,609 @@
+"""Internet radio: the Radio Browser station directory, a live stream source and the session.
+
+:class:`RadioBrowser` searches https://www.radio-browser.info (free, no key). :class:`RadioAudio`
+plays a station's stream through FFmpeg like the music sources do, so pause, the elapsed time and
+the audio filters work the same way. :class:`RadioSession` is the radio mode of one server's
+:class:`~noteblock.player.GuildPlayer`: the playing station, the browsing history and the list
+offered in the panel's dropdown (the panel itself is in ``radio_ui.py``).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import random
+import re
+import subprocess
+import threading
+import time
+from dataclasses import dataclass, field
+
+import aiohttp
+import discord
+
+from .filters import NO_FILTERS, FilterSet, audio_options
+from .panel import fit
+from .player import BufferedOpusAudio, GuildPlayer
+
+log = logging.getLogger(__name__)
+
+USER_AGENT = "NoteBlock/1.0 (+https://github.com/Ntaviouk/NoteBlock)"
+SERVERS_URL = "https://all.api.radio-browser.info/json/servers"
+FALLBACK_SERVER = "de1.api.radio-browser.info"
+API_TIMEOUT = aiohttp.ClientTimeout(total=10)
+POPULAR_POOL = 500  # the most voted stations a random pick is made from
+POPULAR_TTL = 30 * 60  # seconds the pool is reused
+LIST_SIZE = 25  # stations in the panel's dropdown (Discord's limit)
+HISTORY_SIZE = 10  # stations remembered for the << button
+MAX_ATTEMPTS = 3  # stations tried in a row before giving up
+STABLE_AFTER = 30  # seconds a stream must have played for its end not to count as a failure
+# What a station URL (or its HLS playlist) may make FFmpeg open: no file:, concat:, data:...
+PROTOCOLS = "http,https,tcp,tls,crypto"
+STREAM_TIMEOUT = 10  # seconds to wait for the first audio of a station
+
+_HOST = re.compile(r"^[a-z0-9-]+(\.[a-z0-9-]+)*\.radio-browser\.info$")
+
+# ISO 3166 code -> common names (lower case, comma separated) for the /radio country option.
+_COUNTRY_NAMES = {
+    "UA": "ukraine,україна,украина", "PL": "poland,polska", "DE": "germany,deutschland",
+    "FR": "france", "GB": "united kingdom,uk,england,britain,great britain",
+    "US": "united states,usa,america", "IT": "italy", "ES": "spain", "PT": "portugal",
+    "NL": "netherlands", "BE": "belgium", "CH": "switzerland", "AT": "austria",
+    "SE": "sweden", "NO": "norway", "FI": "finland", "DK": "denmark", "IE": "ireland",
+    "CZ": "czechia,czech republic", "SK": "slovakia", "HU": "hungary", "RO": "romania",
+    "BG": "bulgaria", "GR": "greece", "TR": "turkey", "LT": "lithuania", "LV": "latvia",
+    "EE": "estonia", "MD": "moldova", "RU": "russia,россия", "BY": "belarus",
+    "CA": "canada", "MX": "mexico", "BR": "brazil", "AR": "argentina", "AU": "australia",
+    "NZ": "new zealand", "JP": "japan", "CN": "china", "IN": "india",
+    "KR": "south korea,korea",
+}  # fmt: skip
+COUNTRIES = {n: code for code, names in _COUNTRY_NAMES.items() for n in names.split(",")}
+
+
+class RadioError(Exception):
+    """The station directory can't be used right now; the message is safe to show."""
+
+
+@dataclass(frozen=True)
+class Station:
+    uuid: str
+    name: str
+    url: str
+    country: str = ""
+    countrycode: str = ""
+    codec: str = ""
+    bitrate: int = 0
+    tags: tuple[str, ...] = ()
+    hls: bool = False
+    homepage: str = ""
+
+    @classmethod
+    def from_json(cls, data: dict) -> Station | None:
+        url = (data.get("url_resolved") or data.get("url") or "").strip()
+        uuid = str(data.get("stationuuid") or "").strip()
+        name = " ".join(str(data.get("name") or "").split())
+        if not uuid or not url.lower().startswith(("http://", "https://")):
+            return None
+        tags = tuple(t.strip() for t in str(data.get("tags") or "").split(",") if t.strip())
+        try:
+            bitrate = max(int(data.get("bitrate") or 0), 0)
+        except (TypeError, ValueError):
+            bitrate = 0
+        return cls(
+            uuid=uuid,
+            name=name or "Unnamed station",
+            url=url,
+            country=str(data.get("country") or "").strip(),
+            countrycode=str(data.get("countrycode") or "").strip().upper(),
+            codec=str(data.get("codec") or "").strip().upper(),
+            bitrate=bitrate,
+            tags=tags,
+            hls=bool(data.get("hls")),
+            homepage=str(data.get("homepage") or "").strip(),
+        )
+
+    @property
+    def format(self) -> str:
+        """``MP3 128k``, ``HLS``, ... (what is known about the stream)."""
+        codec = "HLS" if self.hls else (self.codec if self.codec != "UNKNOWN" else "")
+        rate = f"{self.bitrate}k" if self.bitrate else ""
+        return " ".join(x for x in (codec, rate) if x)
+
+
+# --------------------------------------------------------------------------- Radio Browser
+
+
+def country_params(country: str) -> dict[str, str]:
+    """Search parameters for a country given as a 2-letter code or a (common) name."""
+    country = " ".join(country.split())
+    if not country:
+        return {}
+    if len(country) == 2 and country.isalpha():
+        return {"countrycode": country.upper()}
+    code = COUNTRIES.get(country.casefold())
+    return {"countrycode": code} if code else {"country": country}
+
+
+class RadioBrowser:
+    """Minimal client of the Radio Browser API (https://api.radio-browser.info)."""
+
+    def __init__(self, session: aiohttp.ClientSession | None) -> None:
+        self.session = session
+        self._servers: list[str] = []
+        self._pool: list[Station] = []
+        self._pool_at = 0.0
+
+    async def _discover(self) -> list[str]:
+        """The API servers (the directory is mirrored); the fallback if the list isn't reachable."""
+        try:
+            async with self.session.get(
+                SERVERS_URL, headers={"User-Agent": USER_AGENT}, timeout=API_TIMEOUT
+            ) as resp:
+                resp.raise_for_status()
+                rows = await resp.json(content_type=None)
+            names = {str(r.get("name", "")).lower() for r in rows if isinstance(r, dict)}
+            servers = sorted(n for n in names if _HOST.match(n))
+        except (aiohttp.ClientError, TimeoutError, ValueError) as e:
+            log.info("Radio Browser server list unavailable (%s); using %s", e, FALLBACK_SERVER)
+            servers = []
+        return servers or [FALLBACK_SERVER]
+
+    async def _get(self, path: str, params: dict | None = None):
+        """GET ``path`` from a random mirror; another mirror is tried once if it fails."""
+        if self.session is None:
+            raise RadioError("The radio is not available.")
+        if not self._servers:
+            self._servers = await self._discover()
+        servers = random.sample(self._servers, k=min(2, len(self._servers)))
+        if len(servers) < 2 and servers[0] != FALLBACK_SERVER:
+            servers.append(FALLBACK_SERVER)
+        error: Exception | None = None
+        for host in servers:
+            try:
+                async with self.session.get(
+                    f"https://{host}{path}",
+                    params=params,
+                    headers={"User-Agent": USER_AGENT},
+                    timeout=API_TIMEOUT,
+                ) as resp:
+                    resp.raise_for_status()
+                    return await resp.json(content_type=None)
+            except (aiohttp.ClientError, TimeoutError, ValueError) as e:
+                log.info("Radio Browser request to %s failed: %s", host, e)
+                error = e
+        self._servers = []  # look the mirrors up again next time
+        raise RadioError("Radio Browser isn't reachable right now. Try again later.") from error
+
+    async def search(
+        self,
+        *,
+        name: str = "",
+        tag: str = "",
+        country: str = "",
+        order: str = "clickcount",
+        limit: int = LIST_SIZE,
+    ) -> list[Station]:
+        """Working stations (by popularity, or ``order="random"``); one per station name."""
+        params: dict[str, str | int] = {
+            "hidebroken": "true",
+            "lastcheckok": 1,
+            "order": order,
+            "reverse": "false" if order in ("random", "name") else "true",
+            "limit": limit * 2 if limit < POPULAR_POOL else limit,  # headroom for duplicates
+        }
+        if name.strip():
+            params["name"] = name.strip()
+        if tag.strip():
+            params["tag"] = tag.strip()
+        params.update(country_params(country))
+        rows = await self._get("/json/stations/search", params)
+        if not isinstance(rows, list):
+            raise RadioError("Radio Browser returned something unexpected.")
+        found: list[Station] = []
+        seen: set[str] = set()
+        for row in rows:
+            station = Station.from_json(row) if isinstance(row, dict) else None
+            if station is None or station.name.casefold() in seen:
+                continue
+            seen.add(station.name.casefold())
+            found.append(station)
+            if len(found) >= limit:
+                break
+        return found
+
+    async def popular(self) -> list[Station]:
+        """The most voted stations (cached for a while): the pool of random picks."""
+        if not self._pool or time.monotonic() - self._pool_at > POPULAR_TTL:
+            self._pool = await self.search(order="votes", limit=POPULAR_POOL)
+            self._pool_at = time.monotonic()
+        return self._pool
+
+    async def random_list(self, count: int = LIST_SIZE) -> list[Station]:
+        pool = await self.popular()
+        return random.sample(pool, k=min(count, len(pool)))
+
+    async def click(self, station: Station) -> None:
+        """Count a listen (the API asks clients to do it); best effort."""
+        try:
+            await self._get(f"/json/url/{station.uuid}")
+        except RadioError:
+            pass
+
+
+# --------------------------------------------------------------------------- audio
+
+
+class RadioAudio(BufferedOpusAudio):
+    """A live stream re-encoded to Opus at ``bitrate`` kbps, with the filters ``filters``.
+
+    FFmpeg reconnects by itself after short dropouts. ``start`` only sets where the elapsed time
+    begins (a stream restarted by a filter change keeps counting); the elapsed time is real time,
+    whatever the filters do to the speed.
+    """
+
+    prebuffer_timeout = STREAM_TIMEOUT
+
+    def __init__(
+        self,
+        url: str,
+        *,
+        bitrate: int,
+        start: float = 0.0,
+        filters: FilterSet = NO_FILTERS,
+    ) -> None:
+        self._init_buffer(start, filters)
+        self._speed = 1.0
+        super().__init__(
+            url,
+            bitrate=bitrate,
+            before_options=(
+                "-nostdin -reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5 "
+                f"-rw_timeout {STREAM_TIMEOUT * 1_000_000} -user_agent NoteBlock/1.0 "
+                f"-protocol_whitelist {PROTOCOLS}"
+            ),
+            options=audio_options(filters),
+            stderr=subprocess.DEVNULL,  # dead stations are expected; don't spam the log
+        )
+
+
+# --------------------------------------------------------------------------- session
+
+
+@dataclass
+class RadioSession:
+    """The radio mode of one :class:`GuildPlayer` (kept while the player lives)."""
+
+    player: GuildPlayer
+    running: bool = False
+    current: Station | None = None
+    stations: list[Station] = field(default_factory=list)  # the panel's dropdown
+    criteria: dict[str, str] = field(default_factory=dict)  # the search behind it
+    history: list[Station] = field(default_factory=list)
+    cursor: int = -1  # index in `history` of the station that plays
+    source: RadioAudio | None = None
+
+    def __post_init__(self) -> None:
+        self._token = 0  # identifies the stream whose end is meant (see _after)
+        self._failures = 0  # streams in a row that failed to start or died early
+        self._lock = asyncio.Lock()  # one start/switch at a time
+        self._tasks: set[asyncio.Task] = set()
+
+    # -- state
+
+    @property
+    def browser(self) -> RadioBrowser:
+        return self.player.bot.radio_browser
+
+    @property
+    def elapsed(self) -> float:
+        """Seconds the current station has been playing (frozen while paused)."""
+        return self.source.position if self.source is not None else 0.0
+
+    @property
+    def hist_label(self) -> str:
+        return f"{self.cursor + 1}/{len(self.history)}" if self.history else "-"
+
+    def _vc(self) -> discord.VoiceClient | None:
+        vc = self.player.guild.voice_client
+        return vc if isinstance(vc, discord.VoiceClient) else None
+
+    def set_list(self, stations: list[Station], criteria: dict[str, str]) -> None:
+        self.stations = stations[:LIST_SIZE]
+        self.criteria = {k: v for k, v in criteria.items() if v}
+
+    def _spawn(self, coro, name: str) -> asyncio.Task:
+        task = asyncio.create_task(coro, name=f"radio-{name}-{self.player.guild.id}")
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+        return task
+
+    # -- streams
+
+    async def _open(self, station: Station, start: float = 0.0) -> RadioAudio | None:
+        """A pre-buffered source of ``station``; None if it gave no audio."""
+        vc = self._vc()
+        if vc is None:
+            return None
+        try:
+            source = await asyncio.to_thread(
+                RadioAudio,
+                station.url,
+                bitrate=self.player._bitrate(vc),
+                start=start,
+                filters=self.player.filters,
+            )
+            if await GuildPlayer._buffered(source):
+                return source
+        except Exception as e:  # FFmpeg missing, a broken pipe, ...
+            log.warning("Can't open %s: %s", station.name, e)
+        else:
+            log.info("No audio from %s (%s)", station.name, station.url)
+        return None
+
+    def _play(self, source: RadioAudio, station: Station, *, keep_pause: bool = False) -> bool:
+        """Hand ``source`` to the voice client (the previous stream is stopped and cleaned up)."""
+        vc = self._vc()
+        if vc is None:
+            source.cleanup()
+            return False
+        paused = keep_pause and vc.is_paused()
+        self._token += 1
+        token = self._token
+        if vc.is_playing() or vc.is_paused():
+            vc.stop()  # its player thread cleans the old source up; its end is ignored (token)
+        try:
+            vc.play(source, after=lambda error: self._after(token, error))
+        except discord.ClientException as e:
+            log.error("vc.play failed: %s", e)
+            threading.Thread(target=source.cleanup, daemon=True).start()
+            return False
+        if paused:
+            vc.pause()
+        self.source, self.current = source, station
+        return True
+
+    def _after(self, token: int, error: Exception | None) -> None:  # voice thread
+        if error:
+            log.warning("Radio stream error: %s", error)
+        self.player.bot.loop.call_soon_threadsafe(self._ended, token)
+
+    def _ended(self, token: int) -> None:
+        if token == self._token and self.running:
+            self._spawn(self._recover(), "recover")
+
+    def _push(self, station: Station) -> None:
+        """Make ``station`` the newest history entry, dropping what lies "forward" of the cursor."""
+        del self.history[self.cursor + 1 :]
+        self.history.append(station)
+        del self.history[:-HISTORY_SIZE]
+        self.cursor = len(self.history) - 1
+
+    async def _switched(self, station: Station) -> None:
+        self._spawn(self.browser.click(station), "click")
+        await self.refresh_panel()
+
+    async def refresh_panel(self) -> None:
+        panel = self.player.panel
+        if panel is not None and panel.kind == "radio":
+            await panel.refresh(force=True)
+
+    # -- picking
+
+    async def _candidates(self, exclude: list[Station] | None = None) -> list[Station]:
+        """Random stations (of the current search, else of the popular ones), best guess first."""
+        if self.criteria:
+            found = await self.browser.search(**self.criteria, order="random", limit=LIST_SIZE)
+        else:
+            found = []
+        if not found:
+            found = list(await self.browser.popular())
+        recent = {s.uuid for s in self.history[-HISTORY_SIZE:]}
+        recent |= {s.uuid for s in exclude or ()}
+        random.shuffle(found)
+        fresh = [s for s in found if s.uuid not in recent]
+        return fresh or found
+
+    # -- commands
+
+    async def start(
+        self,
+        stations: list[Station],
+        criteria: dict[str, str],
+        first: Station,
+        reply: discord.Message | None = None,
+    ) -> Station | None:
+        """Switch the server to the radio, playing ``first`` (or another station of the list).
+
+        The playing track (if any) stops only once a station delivers audio. ``reply`` is the
+        message that becomes the radio panel. Returns the station, None if none worked.
+        """
+        async with self._lock:
+            others = [s for s in stations if s is not first]
+            random.shuffle(others)
+            source = station = None
+            for station in [first, *others][:MAX_ATTEMPTS]:
+                source = await self._open(station)
+                if source is not None:
+                    break
+            if source is None:
+                return None
+            await self.player.enter_radio()
+            if not self._play(source, station):
+                await self.player.exit_radio()
+                return None
+            self.set_list(stations, criteria)
+            self._push(station)
+            self._failures = 0
+            await self.show_panel(reply)
+            self._spawn(self.browser.click(station), "click")
+            return station
+
+    async def show_panel(self, reply: discord.Message | None) -> None:
+        """Post the radio panel (in place of ``reply``), retiring the previous panel."""
+        from .radio_ui import RadioPanel
+
+        player = self.player
+        if player.panel is not None:
+            player._retire_panel("FINISHED")
+        panel = RadioPanel(player, self)
+        message = None
+        if reply is not None:
+            try:
+                message = await reply.edit(content=None, embed=panel.embed(), view=panel.view)
+            except discord.HTTPException as e:
+                log.info("Can't edit the status message: %s", e)
+        if message is None:
+            message = await player._say(None, embed=panel.embed(), view=panel.view)
+        if message is None or not self.running:
+            panel.view.stop()
+            panel.stop_updates()
+            return
+        panel.attach(message)
+        player.panel = panel
+
+    async def play_new(self, station: Station) -> bool:
+        """Play a station picked by the user (it becomes the newest history entry)."""
+        async with self._lock:
+            source = await self._open(station)
+            if source is None or not self.running or not self._play(source, station):
+                return False
+            self._push(station)
+            self._failures = 0
+        await self._switched(station)
+        return True
+
+    async def next(self) -> Station | None:
+        """Forward in the history if the user went back, else a new random station."""
+        async with self._lock:
+            if not self.running:
+                return None
+            station = None
+            if self.cursor < len(self.history) - 1:
+                candidate = self.history[self.cursor + 1]
+                source = await self._open(candidate)
+                if source is not None and self._play(source, candidate):
+                    self.cursor += 1
+                    station = candidate
+            if station is None:
+                for candidate in (await self._candidates([self.current]))[:MAX_ATTEMPTS]:
+                    source = await self._open(candidate)
+                    if source is not None and self._play(source, candidate):
+                        self._push(candidate)
+                        station = candidate
+                        break
+            if station is None:
+                return None
+            self._failures = 0
+        await self._switched(station)
+        return station
+
+    async def previous(self) -> Station | None:
+        """Back one step in the history; None if there is nothing before this station."""
+        async with self._lock:
+            if not self.running or self.cursor <= 0:
+                return None
+            candidate = self.history[self.cursor - 1]
+            source = await self._open(candidate)
+            if source is None or not self._play(source, candidate):
+                return None
+            self.cursor -= 1
+            self._failures = 0
+        await self._switched(candidate)
+        return candidate
+
+    async def new_list(self) -> list[Station]:
+        """A fresh random list for the dropdown (of the current search, if there is one)."""
+        found = await self._candidates()
+        self.set_list(found, self.criteria)
+        return self.stations
+
+    async def pause(self) -> bool:
+        vc = self._vc()
+        if vc is None or not self.running or not vc.is_playing():
+            return False
+        vc.pause()
+        await self.refresh_panel()
+        return True
+
+    async def resume(self) -> bool:
+        vc = self._vc()
+        if vc is None or not self.running or not vc.is_paused():
+            return False
+        vc.resume()
+        await self.refresh_panel()
+        return True
+
+    async def restart_stream(self) -> bool:
+        """Open the current station again (the audio filters changed); keeps the elapsed time."""
+        async with self._lock:
+            station = self.current
+            if not self.running or station is None:
+                return False
+            source = await self._open(station, start=self.elapsed)
+            if (
+                source is None
+                or not self.running
+                or not self._play(source, station, keep_pause=True)
+            ):
+                return False
+        await self.refresh_panel()
+        return True
+
+    async def _recover(self) -> None:
+        """The stream ended or died: move on to another station, give up after MAX_ATTEMPTS."""
+        async with self._lock:
+            if not self.running:
+                return
+            failed = self.current
+            self._failures = 1 if self.elapsed >= STABLE_AFTER else self._failures + 1
+            try:
+                pool = await self._candidates([failed] if failed else None)
+            except RadioError:
+                pool = []
+            found = None
+            for candidate in pool:
+                if self._failures >= MAX_ATTEMPTS or not self.running:
+                    break
+                if failed is not None:
+                    name = discord.utils.escape_markdown(fit(failed.name, 40))
+                    await self.player._say(f"Station {name} is not responding. Trying another.")
+                source = await self._open(candidate)
+                if source is not None and self.running and self._play(source, candidate):
+                    self._push(candidate)
+                    found = candidate
+                    break
+                failed = candidate
+                self._failures += 1
+            if not self.running:
+                return
+            if found is None:
+                await self.player._say("No working station found. Radio stopped.")
+                await self.player.exit_radio("STOPPED")
+                return
+        await self._switched(found)
+
+    async def stop(self) -> None:
+        """Leave the radio mode: the stream stops, the pending work is cancelled."""
+        self.running = False
+        self._token += 1  # the end of the stopped stream is not a failure
+        vc = self._vc()
+        if vc is not None and (vc.is_playing() or vc.is_paused()):
+            vc.stop()
+        self.source = None
+        current = asyncio.current_task()
+        for task in list(self._tasks):
+            if task is not current:
+                task.cancel()
+
+
+__all__ = [
+    "COUNTRIES",
+    "HISTORY_SIZE",
+    "LIST_SIZE",
+    "RadioAudio",
+    "RadioBrowser",
+    "RadioError",
+    "RadioSession",
+    "Station",
+    "country_params",
+]
