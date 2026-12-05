@@ -179,7 +179,8 @@ The bot reads its configuration from environment variables. For local runs they 
 | `YTDLP_COOKIES_FILE` | No | Path of a `cookies.txt` file (raw Netscape text). Precedence: `YTDLP_COOKIES_B64`, then `YTDLP_COOKIES_FILE`, then `YTDLP_COOKIES`. A missing or unreadable file is logged as a warning and the next source is used. On the phone: `/root/NoteBlock/cookies.txt`. |
 | `UPDATE_INTERVAL` | No | Phone hosting only: seconds between checks of the `production` branch (default 60, minimum 10). |
 | `POT_PROVIDER_URL` | No | Base URL of the PO token provider. Set to `http://127.0.0.1:4416` in the Docker image, where the provider is started automatically; empty (the default when running locally) means yt-dlp's own defaults. See [YouTube PO tokens](#youtube-po-tokens). |
-| `YTDLP_PLAYER_CLIENTS` | No | Comma-separated YouTube player clients used while `POT_PROVIDER_URL` is set. Default: `default,mweb` (`default` = yt-dlp's own choice for the session). |
+| `YTDLP_PLAYER_CLIENTS` | No | Comma-separated YouTube player clients (`default` = yt-dlp's own choice for the session). With `POT_PROVIDER_URL` set the default is `default,mweb`. Without a provider and without cookies the default is `visionos`, which skips yt-dlp's JavaScript challenge and halves lookup time (on failure the lookup is retried with yt-dlp's defaults); set `default` to turn that off. |
+| `AUDIO_CACHE_MB` | No | Disk space for the per-server audio cache (default 200, `0` turns it off). The previous, current and next track are kept as files in the temp directory so `/skip` and going back start instantly; the files are deleted when the bot leaves the channel and at startup. |
 
 Global slash command sync can take up to an hour. If `DEV_GUILD_ID` is set, commands are synced to that server immediately. This is convenient during development, but the commands are then registered only on that server. Leave the variable empty in production.
 
