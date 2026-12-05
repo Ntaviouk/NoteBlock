@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 from typing import TYPE_CHECKING
 
 import discord
@@ -39,6 +40,10 @@ MIN_BITRATE, MAX_BITRATE = 64, 256  # kbps bounds for re-encoding to the voice c
 PREBUFFER_PACKETS = 50  # ~1 s of 20 ms Opus packets
 READAHEAD_PACKETS = 100  # ~2 s; the most the reader thread runs ahead of the player
 PREBUFFER_TIMEOUT = 20  # seconds to wait for the pre-buffer before playing what has arrived
+# Gapless playback: this many seconds before the current track ends, the next one's audio source
+# is created and pre-buffered, so it can start the moment the current one is over.
+PRESTART_SECONDS = 20
+PREPARED_MAX_AGE = 120  # a pre-started source idle for longer (e.g. paused) is rebuilt instead
 
 
 class YTDLPAudio(discord.FFmpegOpusAudio):
@@ -220,14 +225,28 @@ class GuildPlayer:
         self._next = asyncio.Event()
         self._closed = False
         self._blocked_notice = 0.0  # youtube_blocked_until() value the channel was told about
+        self._started_at = 0.0  # time.monotonic() when the current track started playing
+        # Look-ahead: the queue's head is resolved in the background while a track plays, and
+        # shortly before the track ends its audio source is created and pre-buffered.
+        self._prefetch_track: Track | None = None
+        self._prefetch_task: asyncio.Task | None = None
+        self._prepare_track: Track | None = None  # head that is being / has been prepared
+        self._prepare_task: asyncio.Task | None = None
+        self._prepared: YTDLPAudio | None = None  # its source, once pre-buffered (at most one)
+        self._prepared_at = 0.0
+        self._watch_task: asyncio.Task | None = None
         self.task = asyncio.create_task(self._loop(), name=f"player-{guild.id}")
 
     @property
     def upcoming(self) -> list[Track]:
         return list(self.queue._queue)  # read-only peek at the pending tracks
 
+    def _head(self) -> Track | None:
+        return self.queue._queue[0] if self.queue._queue else None
+
     def add(self, track: Track) -> None:
         self.queue.put_nowait(track)
+        self._plan()
 
     async def _say(self, content: str | None = None, *, embed: discord.Embed | None = None):
         try:
@@ -246,7 +265,105 @@ class GuildPlayer:
         while not self.queue.empty():
             self.queue.get_nowait()
             removed += 1
+        self._plan()
         return removed
+
+    # ------------------------------------------------------------------ look-ahead
+
+    def _plan(self) -> None:
+        """React to the queue's head (or the playback position) having changed. Idempotent."""
+        head = self._head()
+        if self._prepare_track is not None and self._prepare_track is not head:
+            self._drop_prepared()  # that track is gone (cleared) or no longer next
+        if self._closed or self.current is None or head is None:
+            return
+        if self._prefetch_track is not head:  # one attempt per track; playback retries on failure
+            if self._prefetch_task is not None:
+                self._prefetch_task.cancel()  # only stops waiting: the lookup itself carries on
+            self._prefetch_track = head
+            if not head.fresh:
+                self._prefetch_task = asyncio.create_task(self._prefetch(head))
+        if self._prepare_track is None and self._prestart_due():
+            self._prepare_track = head
+            self._prepare_task = asyncio.create_task(self._prepare(head))
+
+    def _prestart_due(self) -> bool:
+        track = self.current
+        if track is None or not track.duration:  # unknown length: no pre-start
+            return False
+        return track.duration - (time.monotonic() - self._started_at) <= PRESTART_SECONDS
+
+    async def _prefetch(self, track: Track) -> None:
+        try:
+            await track.resolve()
+        except Exception as e:  # playback retries it when the track's turn comes
+            log.debug("Prefetch of %s failed: %s", track.query, e)
+
+    async def _watch(self, track: Track) -> None:
+        """Wake up when the playing track is about to end and pre-start the next one."""
+        if not track.duration:
+            return
+        delay = track.duration - PRESTART_SECONDS - (time.monotonic() - self._started_at)
+        if delay > 0:
+            await asyncio.sleep(delay)
+        if self.current is track:
+            self._plan()
+
+    async def _prepare(self, track: Track) -> None:
+        """Create and pre-buffer ``track``'s source ahead of its turn (see ``_take_prepared``)."""
+        vc = self.guild.voice_client
+        if not isinstance(vc, discord.VoiceClient) or not vc.is_connected():
+            return
+        source = None
+        try:
+            await track.resolve()
+            source = self._source(track, vc)
+            ready = await asyncio.to_thread(source.prebuffer)
+        except asyncio.CancelledError:
+            if source is not None:
+                source.cleanup()
+            raise
+        except Exception as e:  # playback retries it when the track's turn comes
+            log.debug("Pre-start of %s failed: %s", track.query, e)
+            if source is not None:
+                source.cleanup()
+            return
+        if not ready or self._closed or self._prepare_track is not track:
+            source.cleanup()
+            return
+        self._prepared, self._prepared_at = source, time.monotonic()
+
+    def _drop_prepared(self) -> None:
+        """Forget the pre-started track: stop its task and kill its yt-dlp/FFmpeg processes."""
+        task, self._prepare_task = self._prepare_task, None
+        if task is not None and not task.done():
+            task.cancel()  # _prepare cleans up the source it is holding
+        source, self._prepared = self._prepared, None
+        self._prepare_track = None
+        if source is not None:
+            source.cleanup()
+
+    async def _take_prepared(self, track: Track) -> YTDLPAudio | None:
+        """The pre-buffered source for ``track`` if there is a usable one, else None."""
+        if self._prepare_track is not track:
+            self._drop_prepared()
+            return None
+        task = self._prepare_task
+        if task is not None and not task.done():
+            await asyncio.wait({task})  # it started already: finishing is quicker than redoing it
+        source, self._prepared = self._prepared, None
+        self._prepare_track = self._prepare_task = None
+        if source is not None and time.monotonic() - self._prepared_at > PREPARED_MAX_AGE:
+            source.cleanup()
+            return None
+        return source
+
+    async def _stop_background(self) -> None:
+        tasks = [t for t in (self._prefetch_task, self._prepare_task, self._watch_task) if t]
+        self._drop_prepared()
+        for t in tasks:
+            t.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
 
     async def _set_status(self, track: Track, content: str) -> None:
         """Show ``content`` in the track's "Loading…" reply, if it has one (best effort)."""
@@ -298,37 +415,40 @@ class GuildPlayer:
                 await self.destroy()
                 return
 
-            try:
-                await self._set_status(track, loading_text(track))
-                await track.resolve()
-                source = self._source(track, vc)
-            except YouTubeBlockedError as e:
-                # A direct YouTube link while YouTube is on hold. Tell the channel once per block
-                # window; the other queued YouTube tracks are skipped silently.
-                until = youtube_blocked_until()
-                if track.status_message or until != self._blocked_notice:
-                    self._blocked_notice = until
-                    await self._announce(track, f"{e}", None)
-                continue
-            except SourceError as e:
-                await self._announce(track, f"{e} Skipping.", None)
-                continue
-            except Exception:
-                log.exception("Failed to prepare %s", track.query)
-                await self._announce(track, f"Couldn't play “{track.title}”. Skipping.", None)
-                continue
+            # A pre-started track skips the "Loading…" step: its source is ready already.
+            source = await self._take_prepared(track)
+            if source is None:
+                try:
+                    await self._set_status(track, loading_text(track))
+                    await track.resolve()
+                    source = self._source(track, vc)
+                except YouTubeBlockedError as e:
+                    # A direct YouTube link while YouTube is on hold. Tell the channel once per
+                    # block window; the other queued YouTube tracks are skipped silently.
+                    until = youtube_blocked_until()
+                    if track.status_message or until != self._blocked_notice:
+                        self._blocked_notice = until
+                        await self._announce(track, f"{e}", None)
+                    continue
+                except SourceError as e:
+                    await self._announce(track, f"{e} Skipping.", None)
+                    continue
+                except Exception:
+                    log.exception("Failed to prepare %s", track.query)
+                    await self._announce(track, f"Couldn't play “{track.title}”. Skipping.", None)
+                    continue
 
-            try:
-                # Fill the buffer first so the first packets aren't late (see PREBUFFER_PACKETS).
-                ready = await asyncio.to_thread(source.prebuffer)
-            except BaseException:
-                source.cleanup()
-                raise
-            if not ready:
-                source.cleanup()
-                log.error("No audio arrived for %s", track.query)
-                await self._announce(track, f"Couldn't play “{track.title}”. Skipping.", None)
-                continue
+                try:
+                    # Fill the buffer first so the first packets aren't late (PREBUFFER_PACKETS).
+                    ready = await asyncio.to_thread(source.prebuffer)
+                except BaseException:
+                    source.cleanup()
+                    raise
+                if not ready:
+                    source.cleanup()
+                    log.error("No audio arrived for %s", track.query)
+                    await self._announce(track, f"Couldn't play “{track.title}”. Skipping.", None)
+                    continue
 
             self.current = track
             try:
@@ -341,9 +461,15 @@ class GuildPlayer:
                     await self._announce(track, f"Couldn't play “{track.title}”. Skipping.", None)
                 continue
 
+            self._started_at = time.monotonic()
+            self._watch_task = asyncio.create_task(
+                self._watch(track), name=f"watch-{self.guild.id}"
+            )
+            self._plan()  # prefetch what is next
             await self._announce(track, None, self.now_playing_embed())
             await self._next.wait()
             self.current = None
+            self._watch_task.cancel()
 
     def now_playing_embed(self) -> discord.Embed:
         track = self.current
@@ -374,6 +500,7 @@ class GuildPlayer:
         self._closed = True
         self.bot.players.pop(self.guild.id, None)
         self.clear()
+        await self._stop_background()
         vc = self.guild.voice_client
         if vc is not None:
             await vc.disconnect(force=True)
