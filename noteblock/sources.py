@@ -169,14 +169,24 @@ def _normalize_cookies(text: str) -> tuple[str, CookieStats]:
 
 
 def _cookie_text() -> str | None:
-    """Raw cookies.txt text from YTDLP_COOKIES_B64 (preferred) or YTDLP_COOKIES."""
+    """Raw cookies.txt text: YTDLP_COOKIES_B64, else YTDLP_COOKIES_FILE, else YTDLP_COOKIES."""
     b64 = "".join((os.getenv("YTDLP_COOKIES_B64") or "").split())
     if b64:
         try:
             raw = base64.b64decode(b64 + "=" * (-len(b64) % 4), validate=True)
             return raw.decode("utf-8", errors="replace")
         except ValueError:
-            log.warning("YTDLP_COOKIES_B64 is not valid base64; falling back to YTDLP_COOKIES")
+            log.warning("YTDLP_COOKIES_B64 is not valid base64; falling back to the next source")
+    path = (os.getenv("YTDLP_COOKIES_FILE") or "").strip()
+    if path:
+        try:
+            with open(os.path.expanduser(path), encoding="utf-8", errors="replace") as f:
+                return f.read()
+        except OSError as e:
+            log.warning(
+                "YTDLP_COOKIES_FILE could not be read (%s); falling back to the next source",
+                e.strerror or type(e).__name__,
+            )
     return os.getenv("YTDLP_COOKIES") or None
 
 
