@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING
 import discord
 
 from .cache import TrackCache, stop_process
+from .filters import NO_FILTERS, FilterSet, audio_options
 from .panel import Panel
 from .sources import (
     SourceError,
@@ -45,6 +46,7 @@ PREBUFFER_TIMEOUT = 20  # seconds to wait for the pre-buffer before playing what
 FRAME_SECONDS = 0.02  # every Opus packet the voice client sends is 20 ms of audio
 HISTORY_SIZE = 20  # played tracks remembered for "previous"
 PREVIOUS_RESTART_AFTER = 5  # seconds into a track after which "previous" restarts it instead
+FILTER_DEBOUNCE = 0.5  # seconds of quiet after the last /filter change before it is applied
 
 
 class BufferedOpusAudio(discord.FFmpegOpusAudio):
@@ -54,19 +56,21 @@ class BufferedOpusAudio(discord.FFmpegOpusAudio):
     20 ms packets the voice client has taken, so it stands still while playback is paused.
     """
 
-    def _init_buffer(self, start: float) -> None:
+    def _init_buffer(self, start: float, filters: FilterSet = NO_FILTERS) -> None:
+        self.filters = filters  # what this source was built with (it can't change afterwards)
         self._closing = threading.Event()
         self._packets = 0  # non-empty packets read ahead so far
         self._ready = threading.Event()  # pre-buffer filled (or the stream ended)
         self._buffer: queue.Queue[bytes] = queue.Queue(READAHEAD_PACKETS)
         self._reader: threading.Thread | None = None
         self._start = start  # seconds into the track this source begins at
+        self._speed = filters.speed  # source seconds carried by one second of output
         self._played = 0  # packets handed to the voice client
 
     @property
     def position(self) -> float:
-        """Seconds into the track that have been played."""
-        return self._start + self._played * FRAME_SECONDS
+        """Seconds of the track (source time, whatever the filters do to the speed) played."""
+        return self._start + self._played * FRAME_SECONDS * self._speed
 
     def prebuffer(self) -> bool:
         """Block until about a second of audio is buffered; False if the stream gave nothing.
@@ -142,14 +146,22 @@ class FileAudio(BufferedOpusAudio):
     to ``start`` seconds; otherwise it encodes to Opus at ``bitrate`` kbps.
     """
 
-    def __init__(self, path: str, *, copy: bool, bitrate: int, start: float = 0.0) -> None:
-        self._init_buffer(start)
+    def __init__(
+        self,
+        path: str,
+        *,
+        copy: bool,
+        bitrate: int,
+        start: float = 0.0,
+        filters: FilterSet = NO_FILTERS,
+    ) -> None:
+        self._init_buffer(start, filters)
         super().__init__(
             path,
-            codec="copy" if copy else None,
+            codec="copy" if copy and not filters.active else None,  # filters need a re-encode
             bitrate=bitrate,
             before_options=_seek_options(start),
-            options="-vn",
+            options=audio_options(filters),
         )
 
 
@@ -164,7 +176,7 @@ class YTDLPAudio(BufferedOpusAudio):
 
     With ``copy`` (the source is already Opus) FFmpeg only remuxes the stream into Ogg, which
     avoids a lossy second encode; otherwise it encodes to Opus at ``bitrate`` kbps. ``start``
-    skips that many seconds of the stream.
+    skips that many seconds of the stream. Active ``filters`` always re-encode.
     """
 
     def __init__(
@@ -175,8 +187,9 @@ class YTDLPAudio(BufferedOpusAudio):
         copy: bool,
         bitrate: int,
         start: float = 0.0,
+        filters: FilterSet = NO_FILTERS,
     ) -> None:
-        self._init_buffer(start)
+        self._init_buffer(start, filters)
         # With "-o -" yt-dlp still writes fragment files (DASH/HLS) into its working directory,
         # so give every process its own scratch directory and delete it on cleanup.
         self._workdir: str | None = tempfile.mkdtemp(prefix="noteblock-")
@@ -186,10 +199,10 @@ class YTDLPAudio(BufferedOpusAudio):
             super().__init__(
                 self._ytdlp.stdout,
                 pipe=True,
-                codec="copy" if copy else None,  # anything but copy -> libopus
+                codec="copy" if copy and not filters.active else None,  # else libopus
                 bitrate=bitrate,
                 before_options=_seek_options(start),
-                options="-vn",
+                options=audio_options(filters),
             )
         except BaseException:
             self._stop_ytdlp()
@@ -283,7 +296,9 @@ class GuildPlayer:
         self._arming: tuple[Track, asyncio.Task] | None = None
         # The latest "Now playing" panel: the only one with working buttons (see panel.py).
         self.panel: Panel | None = None
-        self.filter_label: str | None = None  # shown as the panel's FILTER line when set
+        self.filters = NO_FILTERS  # live audio filters of this session (see set_filters)
+        self._filter_dirty = False
+        self._filter_task: asyncio.Task | None = None
         self._panels_shown = 0
         self._panel_tasks: set[asyncio.Task] = set()  # panels being turned into static records
         self._blocked_notice = 0.0  # youtube_blocked_until() value the channel was told about
@@ -302,6 +317,11 @@ class GuildPlayer:
         """Seconds of the current track played so far (0 when nothing plays); frozen on pause."""
         source = self._source
         return source.position if self.current is not None and source is not None else 0.0
+
+    @property
+    def filter_label(self) -> str | None:
+        """Text of the panel's FILTER line; None when no filter is active."""
+        return self.filters.label()
 
     def _head(self) -> Track | None:
         return self.queue._queue[0] if self.queue._queue else None
@@ -509,6 +529,9 @@ class GuildPlayer:
         Uses the cached file when there is one (near-instant), else streams through yt-dlp.
         """
         source = await self._take_armed(track) if not start else None
+        if source is not None and source.filters != self.filters:  # filters changed meanwhile
+            await asyncio.to_thread(source.cleanup)
+            source = None
         if source is None:
             source = await self._file_source(track, vc, start)
         if source is not None:
@@ -523,6 +546,7 @@ class GuildPlayer:
             copy=track.acodec == "opus",
             bitrate=self._bitrate(vc),
             start=start,
+            filters=self.filters,
         )
         return source if await self._buffered(source) else None
 
@@ -538,7 +562,12 @@ class GuildPlayer:
         if path is None:
             return None
         return await asyncio.to_thread(
-            FileAudio, path, copy=track.acodec == "opus", bitrate=self._bitrate(vc), start=start
+            FileAudio,
+            path,
+            copy=track.acodec == "opus",
+            bitrate=self._bitrate(vc),
+            start=start,
+            filters=self.filters,
         )
 
     @staticmethod
@@ -683,6 +712,37 @@ class GuildPlayer:
             await self._refresh_panel()  # the position jumped
             return True
 
+    async def set_filters(self, filters: FilterSet) -> None:
+        """Change the audio filters: the panel shows them now, the audio follows shortly.
+
+        Changes arriving within FILTER_DEBOUNCE of each other are applied together: the playing
+        track restarts at its current position with the new chain, and the pre-opened next track
+        is opened again.
+        """
+        if filters == self.filters:
+            return
+        self.filters = filters
+        self._filter_dirty = True
+        if self._filter_task is None or self._filter_task.done():
+            self._filter_task = asyncio.create_task(
+                self._apply_filters(), name=f"filters-{self.guild.id}"
+            )
+        await self._refresh_panel()
+
+    async def _apply_filters(self) -> None:
+        while True:
+            while self._filter_dirty:
+                self._filter_dirty = False
+                await asyncio.sleep(FILTER_DEBOUNCE)
+            if self._closed:
+                return
+            self._drop_armed()  # re-armed with the new chain by _plan
+            if self.current is not None:
+                await self.restart_current(self.position)
+            self._plan()
+            if not self._filter_dirty:
+                return
+
     async def previous(self) -> Track | None:
         """Go back: restart the current track if it has played a while, else the one before it.
 
@@ -705,6 +765,8 @@ class GuildPlayer:
         if self._closed:
             return
         self._closed = True
+        if self._filter_task is not None and self._filter_task is not asyncio.current_task():
+            self._filter_task.cancel()
         self.bot.players.pop(self.guild.id, None)
         self.clear()
         self._retire_panel("STOPPED")
