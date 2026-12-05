@@ -14,6 +14,7 @@
 
 - [Features](#features)
 - [Commands](#commands)
+  - [The Now playing panel](#the-now-playing-panel)
 - [Supported sources](#supported-sources)
 - [Project structure](#project-structure)
 - [Requirements](#requirements)
@@ -42,7 +43,7 @@
 - Keeps playing when YouTube blocks the bot (sign-in check): Spotify tracks and text queries, which only search YouTube for the audio, are then played from SoundCloud instead, and further YouTube requests pause for 10 minutes (see [Troubleshooting](#troubleshooting)).
 - Passes the audio through without re-encoding when the source is Opus (as on YouTube), so there is no quality loss. Other sources are encoded at the voice channel's bitrate.
 - Per-server queue with a playback loop; the queue and player state are kept in memory.
-- Slash-command interface (`/play`, `/skip`, `/queue`, `/clear`, `/stop`). No privileged gateway intents are required.
+- Slash-command interface (`/play`, `/pause`, `/resume`, `/previous`, `/skip`, `/queue`, `/clear`, `/stop`) and a retro cassette-deck "Now playing" panel with buttons (see [The Now playing panel](#the-now-playing-panel)). No privileged gateway intents are required.
 - Adds up to 100 tracks from a single album or playlist link.
 - Artist links queue that artist's top 10 tracks: a Spotify artist, a SoundCloud user (their 10 popular tracks) or a YouTube channel (its 10 most popular videos).
 - Disconnects automatically after 5 minutes with an empty queue, or when no humans are left in the voice channel.
@@ -55,12 +56,39 @@
 | Command | Description |
 |---|---|
 | `/play <link or query>` | Adds a track, album, playlist or an artist's top 10 tracks to the queue. You must be in a voice channel. The bot joins it and starts playback. |
+| `/pause` | Pauses the current track. |
+| `/resume` | Resumes a paused track. |
+| `/previous` | Restarts the current track if it has played for more than 5 seconds, otherwise goes back to the previous track. |
 | `/skip` | Skips the current track. |
 | `/queue` | Shows the current track and the first 10 tracks in the queue. |
 | `/clear` | Removes all upcoming tracks from the queue. The current track keeps playing. |
 | `/stop` | Stops playback, clears the queue and leaves the channel. |
 
-All commands are guild-only (they are not available in DMs). The bot's reply messages are written in English; they are string literals in `noteblock/bot.py`, `noteblock/player.py` and `noteblock/sources.py`.
+### The Now playing panel
+
+When a track starts, the bot posts a panel drawn in ASCII like the faceplate of an old hi-fi deck: title, artist, a progress bar with elapsed and total time (`[ LIVE ]` and `--:--` when the length is unknown), the status (PLAYING, PAUSED), the queue length and the next track. The track's title above it is a link; the requester and the thumbnail are shown next to it. While a track plays the panel is edited every 10 seconds, and immediately on pause, resume, previous and seek.
+
+```text
++------------------------------------------+
+|  N O T E B L O C K           [ SIDE A ]  |
+|==========================================|
+|                                          |
+|  > NEVER GONNA GIVE YOU UP               |
+|    Rick Astley                           |
+|                                          |
+|  [##############>.....................]  |
+|  01:23                            03:33  |
+|                                          |
+|  STATUS  PLAYING   QUEUE  3              |
+|  NEXT    a-ha - Take On Me               |
++------------------------------------------+
+```
+
+Long titles are shortened with `...`. Lines with East Asian or other wide characters are drawn without the right border, because their width can't be relied on in a monospace font.
+
+The buttons under the panel are `|<<` (previous), `||` (pause; it turns into `>` to resume), `>>|` (next) and `[]` (stop). Only members who are in the bot's voice channel can use them; everyone else gets a private hint. Only the latest panel of a server has buttons: when a new panel appears, the track ends, or the bot stops or leaves, the previous panel is edited into a static record (STOPPED or FINISHED) without buttons. The buttons keep working after a bot restart as long as the message still has them: a press on a panel with nothing playing answers "Nothing is playing." and removes the buttons. A paused track is never disconnected for idleness.
+
+All commands are guild-only (they are not available in DMs). The bot's reply messages are written in English; they are string literals in `noteblock/bot.py`, `noteblock/panel.py`, `noteblock/player.py` and `noteblock/sources.py`.
 
 ## Supported sources
 
@@ -100,6 +128,7 @@ Limits and behavior:
 │   ├── __init__.py
 │   ├── __main__.py           # Entry point (python -m noteblock)
 │   ├── bot.py                # Bot class, slash commands, voice state handling
+│   ├── panel.py              # Now playing panel: ASCII faceplate rendering, live updates, buttons
 │   ├── player.py             # Per-server queue and playback loop, idle timeout
 │   └── sources.py            # Query resolution: yt-dlp, Spotify, text search
 ├── .github/workflows/
