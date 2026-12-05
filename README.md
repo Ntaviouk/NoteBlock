@@ -15,6 +15,7 @@
 - [Features](#features)
 - [Commands](#commands)
   - [The Now playing panel](#the-now-playing-panel)
+  - [Audio filters](#audio-filters)
 - [Supported sources](#supported-sources)
 - [Project structure](#project-structure)
 - [Requirements](#requirements)
@@ -63,6 +64,7 @@
 | `/queue` | Shows the current track and the first 10 tracks in the queue. |
 | `/clear` | Removes all upcoming tracks from the queue. The current track keeps playing. |
 | `/stop` | Stops playback, clears the queue and leaves the channel. |
+| `/filter ...` | Audio filters, applied live. See [Audio filters](#audio-filters). |
 
 ### The Now playing panel
 
@@ -90,6 +92,28 @@ The buttons under the panel are `|<<` (previous), `||` (pause; it turns into `>`
 
 All commands are guild-only (they are not available in DMs). The bot's reply messages are written in English; they are string literals in `noteblock/bot.py`, `noteblock/panel.py`, `noteblock/player.py` and `noteblock/sources.py`.
 
+### Audio filters
+
+`/filter` changes how the music sounds while it plays. Filters combine, and they apply to the playing track and to every track after it. Only members who are in the bot's voice channel can change them.
+
+| Command | Effect |
+|---|---|
+| `/filter bassboost level:<0-20>` | Boosts the bass by that many dB (0 = off). |
+| `/filter treble level:<0-15>` | Boosts the treble by that many dB (0 = off). |
+| `/filter nightcore speed:<1.0-1.5>` | Faster and higher pitched (1.0 or no value = off). |
+| `/filter vaporwave speed:<0.6-1.0>` | Slower and lower pitched (1.0 or no value = off). Replaces nightcore, and the other way round. |
+| `/filter speed value:<0.5-2.0>` | Changes the tempo without changing the pitch (1.0 = normal). |
+| `/filter 8d hz:<0-1.0>` | Pans the sound around between the left and right ear, `hz` times per second (0 = off, default 0.2). |
+| `/filter reset` | Turns all filters off. |
+| `/filter show` | Lists the active filters (only you see it). |
+
+Notes:
+
+- A change takes effect within about a second: the track continues from the same point. Commands sent in quick succession are applied together. The Now playing panel shows a `FILTER` line while something is active.
+- The progress bar and the track length stay in the track's own time, even with nightcore, vaporwave or speed.
+- With a filter on, the audio is re-encoded to Opus at the voice channel's bitrate instead of being passed through, which uses some CPU (about a fifth of one core on a phone). Boosts go through a limiter so they don't clip.
+- Filters last until `/filter reset`, `/stop` or until the bot leaves the channel.
+
 ## Supported sources
 
 | Input | How it is handled |
@@ -109,7 +133,7 @@ Spotify details:
 
 Audio quality:
 
-- yt-dlp is asked for an Opus stream first. When the source is Opus (typical for YouTube), it is passed through without re-encoding, so Discord receives the original audio.
+- yt-dlp is asked for an Opus stream first. When the source is Opus (typical for YouTube), it is passed through without re-encoding, so Discord receives the original audio (unless an [audio filter](#audio-filters) is on).
 - Other sources (for example SoundCloud) are encoded to Opus at the voice channel's bitrate, limited to 64–256 kbps.
 
 Limits and behavior:
@@ -128,6 +152,7 @@ Limits and behavior:
 │   ├── __init__.py
 │   ├── __main__.py           # Entry point (python -m noteblock)
 │   ├── bot.py                # Bot class, slash commands, voice state handling
+│   ├── filters.py            # Audio filters: settings and the FFmpeg filter chain
 │   ├── panel.py              # Now playing panel: ASCII faceplate rendering, live updates, buttons
 │   ├── player.py             # Per-server queue and playback loop, idle timeout
 │   └── sources.py            # Query resolution: yt-dlp, Spotify, text search
