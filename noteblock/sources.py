@@ -19,7 +19,7 @@ import urllib.request
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 import aiohttp
 import yt_dlp
@@ -32,6 +32,9 @@ log = logging.getLogger(__name__)
 MAX_PLAYLIST_TRACKS = 100
 ARTIST_TOP_TRACKS = 10  # tracks queued for an artist link (Spotify artist, SoundCloud user, ...)
 STREAM_URL_TTL = 5 * 60  # seconds a resolved stream URL is trusted before re-extracting
+# googlevideo URLs say when they expire; trust them until then minus a margin, for at most this long
+YOUTUBE_URL_MARGIN = 10 * 60
+YOUTUBE_URL_MAX_TTL = 60 * 60
 # Prefer Opus so the player can remux it as-is instead of re-encoding. Shared by the extraction
 # (Track.resolve) and the yt-dlp download process so both pick the same format.
 AUDIO_FORMAT = "bestaudio[acodec=opus]/bestaudio/best"
@@ -416,6 +419,36 @@ def _int(value) -> int | None:
         return None
 
 
+_EXPIRE_PATH_RE = re.compile(r"/expire/(\d+)(?:/|$)")
+
+
+def stream_url_ttl(url: str | None, now: float | None = None) -> float:
+    """Seconds a freshly resolved stream URL stays usable.
+
+    YouTube (googlevideo) URLs carry their expiry as ``expire=<unix time>``; they are trusted until
+    10 minutes before that, for at most an hour. Every other source keeps ``STREAM_URL_TTL``.
+    """
+    if not url:
+        return STREAM_URL_TTL
+    parsed = urlparse(url)
+    if not (parsed.hostname or "").lower().endswith("googlevideo.com"):
+        return STREAM_URL_TTL
+    values = parse_qs(parsed.query).get("expire")
+    expire = _int(values[0]) if values else None
+    if expire is None and (m := _EXPIRE_PATH_RE.search(parsed.path)):
+        expire = _int(m.group(1))
+    if expire is None:
+        return STREAM_URL_TTL
+    remaining = expire - (time.time() if now is None else now) - YOUTUBE_URL_MARGIN
+    return min(max(remaining, 0.0), YOUTUBE_URL_MAX_TTL)
+
+
+def _consume_exception(task: asyncio.Future) -> None:
+    """Mark a finished task's exception as retrieved (its awaiters may have given up)."""
+    if not task.cancelled():
+        task.exception()
+
+
 @dataclass
 class Track:
     title: str
@@ -433,10 +466,13 @@ class Track:
     acodec: str | None = None  # audio codec of the resolved format, e.g. "opus"
     abr: float | None = None  # its average bitrate in kbps, if known
     resolved_at: float = 0.0
+    ttl: float = STREAM_URL_TTL  # seconds after resolved_at that stream_url is still trusted
     # yt-dlp info of the resolved video (JSON-safe): lets the download skip a second extraction.
     info: dict | None = field(default=None, repr=False)
     # "Loading…" reply that becomes the "Now playing" message once playback starts.
     status_message: discord.WebhookMessage | None = field(default=None, repr=False)
+    # The lookup in progress, so concurrent resolve() calls (prefetch + playback) share one.
+    _resolving: asyncio.Future | None = field(default=None, repr=False, compare=False)
 
     def apply_info(self, info: dict) -> None:
         self.stream_url = info.get("url")
@@ -450,11 +486,25 @@ class Track:
         self.thumbnail = info.get("thumbnail") or self.thumbnail
         self.info = yt_dlp.YoutubeDL.sanitize_info(info)  # JSON-safe, for ``--load-info-json``
         self.resolved_at = time.monotonic()
+        self.ttl = stream_url_ttl(self.stream_url)
+
+    @property
+    def fresh(self) -> bool:
+        """Whether ``stream_url`` is resolved and still trusted (stream URLs expire)."""
+        return bool(self.stream_url) and time.monotonic() - self.resolved_at < self.ttl
 
     async def resolve(self) -> None:
-        """Make sure ``stream_url`` is fresh (stream URLs expire)."""
-        if self.stream_url and time.monotonic() - self.resolved_at < STREAM_URL_TTL:
+        """Make sure ``stream_url`` is fresh. Concurrent calls share a single lookup."""
+        if self.fresh:
             return
+        task = self._resolving
+        if task is None or task.done():
+            task = self._resolving = asyncio.ensure_future(self._refresh())
+            task.add_done_callback(_consume_exception)
+        # Shielded: a caller that gives up (e.g. a cancelled prefetch) doesn't abort the lookup.
+        await asyncio.shield(task)
+
+    async def _refresh(self) -> None:
         self.apply_info(await self._lookup())
         if not self.stream_url:
             raise SourceError(f"“{self.title}” has no audio stream.")
