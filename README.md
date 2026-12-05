@@ -16,6 +16,7 @@
 - [Commands](#commands)
   - [The Now playing panel](#the-now-playing-panel)
   - [Audio filters](#audio-filters)
+  - [Radio](#radio)
 - [Supported sources](#supported-sources)
 - [Project structure](#project-structure)
 - [Requirements](#requirements)
@@ -43,6 +44,7 @@
 - Accepts a plain-text query instead of a link. It is searched on Spotify first when Spotify credentials are set, and the audio is then found on YouTube; without credentials (or without a match) the first YouTube search result is played.
 - Keeps playing when YouTube blocks the bot (sign-in check): Spotify tracks and text queries, which only search YouTube for the audio, are then played from SoundCloud instead, and further YouTube requests pause for 10 minutes (see [Troubleshooting](#troubleshooting)).
 - Passes the audio through without re-encoding when the source is Opus (as on YouTube), so there is no quality loss. Other sources are encoded at the voice channel's bitrate.
+- Plays internet radio stations from the free [Radio Browser](https://www.radio-browser.info) directory with `/radio` (see [Radio](#radio)).
 - Per-server queue with a playback loop; the queue and player state are kept in memory.
 - Slash-command interface (`/play`, `/pause`, `/resume`, `/previous`, `/skip`, `/queue`, `/clear`, `/stop`) and a retro cassette-deck "Now playing" panel with buttons (see [The Now playing panel](#the-now-playing-panel)). No privileged gateway intents are required.
 - Adds up to 100 tracks from a single album or playlist link.
@@ -65,6 +67,7 @@
 | `/clear` | Removes all upcoming tracks from the queue. The current track keeps playing. |
 | `/stop` | Stops playback, clears the queue and leaves the channel. |
 | `/filter ...` | Audio filters, applied live. See [Audio filters](#audio-filters). |
+| `/radio [query] [country] [genre]` | Plays an internet radio station. See [Radio](#radio). |
 
 ### The Now playing panel
 
@@ -113,6 +116,54 @@ Notes:
 - The progress bar and the track length stay in the track's own time, even with nightcore, vaporwave or speed.
 - With a filter on, the audio is re-encoded to Opus at the voice channel's bitrate instead of being passed through, which uses some CPU (about a fifth of one core on a phone). Boosts go through a limiter so they don't clip.
 - Filters last until `/filter reset`, `/stop` or until the bot leaves the channel.
+- Filters also apply to radio stations; the stream restarts with the new chain and keeps the elapsed time.
+
+### Radio
+
+`/radio` plays a live internet radio station in your voice channel. All three options are optional:
+
+| Option | Meaning |
+|---|---|
+| `query` | Part of the station name, for example `Radio Roks`. |
+| `country` | A 2-letter country code (`UA`) or a common country name (`Poland`). |
+| `genre` | A tag such as `jazz` or `rock`. |
+
+Without options the bot plays a random station from the 500 most voted ones. With options it plays the most popular match and offers the other matches in a dropdown. Stations come from [Radio Browser](https://www.radio-browser.info), a free community directory (no API key; the bot identifies itself with a `NoteBlock/1.0` User-Agent, picks a mirror at random and reports each started station as a listen, as the API asks). Only stations whose last check succeeded are used. MP3, AAC, Ogg and HLS streams all work, because FFmpeg decodes them and the bot encodes the audio to Opus at the voice channel's bitrate.
+
+```text
++------------------------------------------+
+|  N O T E B L O C K        [ R A D I O ]  |
+|==========================================|
+|                                          |
+|  > RADIO ROKS                            |
+|    UA | MP3 128k                         |
+|                                          |
+|  [ LIVE ]===============*==============  |
+|  12:34                            --:--  |
+|                                          |
+|  STATUS  PLAYING   HIST  3/10            |
+|  TAGS    rock, pop                       |
++------------------------------------------+
+```
+
+The radio panel shows the station, its country and stream format, its first tags, the time since you tuned in (`LIVE`), the status, the `FILTER` line when a filter is on, and the position in the station history (`HIST 3/10`). The buttons work like the music panel's, for members in the bot's voice channel only:
+
+| Control | Action |
+|---|---|
+| `<<` | The previous station of the history (the last 10 stations are remembered). |
+| `\|\|` / `>` | Pause or resume. |
+| `>>` | Forward in the history if you went back, otherwise a new random station (from your last search, if you made one). |
+| `[]` | Stops the radio and leaves the channel. |
+| Dropdown | Up to 25 stations of the current list; picking one plays it. |
+| `Search` | Opens a form (name, genre, country) and replaces the dropdown's list with the results. Nothing changes in the audio; you pick a station from the list. |
+| `Shuffle list` | Loads a new random list into the dropdown. |
+
+How it fits with the music queue:
+
+- `/radio` stops the current track and the bot plays the station instead. The queue is kept but not played while the radio is on, and the bot does not leave for being idle.
+- `/play` turns the radio off and plays the queue again; the new track is added to it as usual. `/stop` stops everything and leaves.
+- `/skip` and `/previous` go to the next and the previous station, `/pause` and `/resume` pause the stream, and `/filter` works as with music.
+- If a station stops or does not answer within about 10 seconds, the bot says so and moves on to another station. After 3 failures in a row it stops the radio. The dropdown lists are not saved: after a bot restart the old radio panel loses its buttons and answers "Radio is off.".
 
 ## Supported sources
 
@@ -155,6 +206,8 @@ Limits and behavior:
 │   ├── filters.py            # Audio filters: settings and the FFmpeg filter chain
 │   ├── panel.py              # Now playing panel: ASCII faceplate rendering, live updates, buttons
 │   ├── player.py             # Per-server queue and playback loop, idle timeout
+│   ├── radio.py              # Internet radio: Radio Browser client, stream source, radio session
+│   ├── radio_ui.py           # Radio panel: dropdown, search form, buttons
 │   └── sources.py            # Query resolution: yt-dlp, Spotify, text search
 ├── .github/workflows/
 │   └── deploy.yml            # CI/CD: checks, then (after approval) publish the production branch
@@ -311,7 +364,7 @@ Installed by the bootstrap into Termux (`$PREFIX/bin/noteblock`):
 |---|---|
 | `noteblock status` | State of both services (`sv status`) and the last 20 bot log lines. |
 | `noteblock logs` | Follows the bot log (`noteblock logs updater` for the updater). |
-| `noteblock start` / `stop` / `restart` | Controls the bot. `stop` lasts until the next boot or `start`. |
+| `noteblock start` / `stop` / `restart` | Controls the bot. `stop` lasts until the next boot or `start`. Stop and restart use `sv -w 30 force-...`: the bot gets SIGTERM (through the service's `control/t`, because `proot` does not forward signals) and SIGKILL after 30 s if it hangs. `restart` logs an ERROR if the process did not change. |
 | `noteblock update` | Checks the `production` branch now and updates and restarts if it moved. |
 | `noteblock edit-env` | Opens the bot's `.env` in nano and offers to restart. |
 | `noteblock ssh-keys` | Fetches the GitHub keys again and re-applies the sshd settings. |
