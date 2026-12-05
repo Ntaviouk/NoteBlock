@@ -21,10 +21,17 @@
   - [Create the Discord application](#create-the-discord-application)
   - [Run locally](#run-locally)
   - [Configuration](#configuration)
+- [Hosting on an Android phone (Termux)](#hosting-on-an-android-phone-termux)
+  - [What you need](#what-you-need)
+  - [Install](#install)
+  - [Configure](#configure)
+  - [Phone settings checklist](#phone-settings-checklist)
+  - [How deploys work](#how-deploys-work)
+  - [The noteblock command](#the-noteblock-command)
+  - [How it is put together](#how-it-is-put-together)
 - [Deployment](#deployment)
-  - [Heroku](#heroku)
   - [CI/CD pipeline](#cicd-pipeline)
-  - [GitHub secrets](#github-secrets)
+  - [Alternative: Heroku (legacy)](#alternative-heroku-legacy)
 - [Troubleshooting](#troubleshooting)
 - [License](#license)
 
@@ -41,7 +48,7 @@
 - Disconnects automatically after 5 minutes with an empty queue, or when no humans are left in the voice channel.
 - Sets its own avatar from `assets/logo.png` on startup if the bot account has none.
 - Gets YouTube PO tokens from a [bgutil](https://github.com/Brainicism/bgutil-ytdlp-pot-provider) provider that the Docker image runs next to the bot (see [YouTube PO tokens](#youtube-po-tokens)).
-- Ships with a `Dockerfile`, a Heroku manifest and a GitHub Actions workflow for checks and deployment.
+- Runs on an old Android phone under Termux, updating itself from a `production` branch after you approve a deploy in GitHub Actions (see [Hosting on an Android phone](#hosting-on-an-android-phone-termux)). A `Dockerfile` and Heroku manifest are kept as an alternative.
 
 ## Commands
 
@@ -96,7 +103,8 @@ Limits and behavior:
 │   ├── player.py             # Per-server queue and playback loop, idle timeout
 │   └── sources.py            # Query resolution: yt-dlp, Spotify, text search
 ├── .github/workflows/
-│   └── deploy.yml            # CI/CD: checks and Heroku deployment
+│   └── deploy.yml            # CI/CD: checks, then (after approval) publish the production branch
+├── deploy/phone/             # Android/Termux hosting: bootstrap, updater, services, `noteblock` CLI
 ├── .env.example              # Template for environment variables
 ├── docker-entrypoint.sh      # Container start: PO token provider in the background, then the bot
 ├── Dockerfile                # Container image (Python, FFmpeg, libopus, deno, PO token provider on Node.js)
@@ -113,6 +121,8 @@ Limits and behavior:
 - Optional: a [bgutil](https://github.com/Brainicism/bgutil-ytdlp-pot-provider) PO token provider server (Node.js 22+ or deno 2+; included and started automatically in the Docker image, see [YouTube PO tokens](#youtube-po-tokens))
 - A Discord bot token
 - Optional: Spotify API credentials, for albums and playlists
+
+On a phone, the [bootstrap](#install) installs all of this inside Termux.
 
 Python dependencies (`requirements.txt`): `discord.py[voice]`, `davey` (pinned, see [Troubleshooting](#troubleshooting)), `yt-dlp[default]`, `bgutil-ytdlp-pot-provider` (pinned), `spotipy`, `aiohttp`, `python-dotenv`.
 
@@ -166,61 +176,101 @@ The bot reads its configuration from environment variables. For local runs they 
 | `DEV_GUILD_ID` | No | Server (guild) ID for instant slash command sync. |
 | `YTDLP_COOKIES` | No | Contents of `cookies.txt` (Netscape format), for when YouTube blocks the server. |
 | `YTDLP_COOKIES_B64` | No | Base64 of `cookies.txt`; used instead of `YTDLP_COOKIES` when set. Recommended for Heroku, because web forms can mangle tabs. |
+| `YTDLP_COOKIES_FILE` | No | Path of a `cookies.txt` file (raw Netscape text). Precedence: `YTDLP_COOKIES_B64`, then `YTDLP_COOKIES_FILE`, then `YTDLP_COOKIES`. A missing or unreadable file is logged as a warning and the next source is used. On the phone: `/root/NoteBlock/cookies.txt`. |
+| `UPDATE_INTERVAL` | No | Phone hosting only: seconds between checks of the `production` branch (default 60, minimum 10). |
 | `POT_PROVIDER_URL` | No | Base URL of the PO token provider. Set to `http://127.0.0.1:4416` in the Docker image, where the provider is started automatically; empty (the default when running locally) means yt-dlp's own defaults. See [YouTube PO tokens](#youtube-po-tokens). |
 | `YTDLP_PLAYER_CLIENTS` | No | Comma-separated YouTube player clients used while `POT_PROVIDER_URL` is set. Default: `default,mweb` (`default` = yt-dlp's own choice for the session). |
 
 Global slash command sync can take up to an hour. If `DEV_GUILD_ID` is set, commands are synced to that server immediately. This is convenient during development, but the commands are then registered only on that server. Leave the variable empty in production.
 
+## Hosting on an Android phone (Termux)
+
+An old Android phone makes a good host: it has a residential IP address (YouTube rarely blocks those, so no PO token provider and usually no cookies are needed), it is always on, and it costs nothing to run. The bot runs inside a Debian container (`proot-distro`) in [Termux](https://termux.dev), because the pinned `davey` package (Discord's end-to-end voice encryption) has wheels for glibc Linux but not for Android. Termux supervises it with `termux-services` (runit) and restarts it after a crash or reboot. Tested target: Samsung Galaxy A52, Android 14, arm64.
+
+### What you need
+
+- **Termux from F-Droid** (<https://f-droid.org/packages/com.termux/>) and **Termux:Boot** from F-Droid. Do not use the Google Play build of Termux, it is outdated and broken. Both must come from the same source (F-Droid).
+- About 2 GB of free storage, Wi-Fi, and the phone on a charger.
+- A GitHub account whose SSH public key you want to use for remote access (the bootstrap trusts `https://github.com/<user>.keys`).
+
+### Install
+
+Open Termux and run the one-liner (about 10 to 20 minutes; it can be run again at any time):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Ntaviouk/NoteBlock/main/deploy/phone/bootstrap.sh | bash
+```
+
+For another GitHub user or repository: `GITHUB_USER=name GITHUB_REPO=owner/repo bash` after the pipe. The bootstrap:
+
+1. Upgrades the Termux packages and installs `proot-distro git openssh termux-services curl nano`.
+2. Installs Debian with `proot-distro`, then inside it `python3`, `ffmpeg`, `libopus0`, `git`, [deno](https://deno.com) (the JavaScript runtime yt-dlp uses for YouTube; it finds it on `PATH`), clones this repository to `/root/NoteBlock` (branch `production` if it exists, else `main`), creates `/root/NoteBlock/.venv` and installs `requirements.txt` (every pinned package has a prebuilt aarch64 wheel for Debian's Python 3.13, nothing is compiled).
+3. Creates `.env` from `.env.example` if it doesn't exist (an existing `.env` is never overwritten).
+4. Installs the two runit services (`noteblock`, `noteblock-updater`), the Termux:Boot script `~/.termux/boot/00-noteblock` and the `noteblock` command.
+5. Sets up `sshd` on port 8022 with key-only login (password login is disabled) and adds the keys from `https://github.com/<user>.keys` to `~/.ssh/authorized_keys`.
+
+At the end it prints the phone's IP, the `ssh` command for your PC and the file paths below. Open the **Termux:Boot** app once after installing it, so Android allows it to start at boot.
+
+To log in from your PC: `ssh -p 8022 -i ~/.ssh/noteblock-phone <termux-user>@<phone-ip>` (the exact line is printed by the bootstrap). Give the phone a fixed IP (DHCP reservation) in your router.
+
+### Configure
+
+Inside Termux run `noteblock edit-env`, set `DISCORD_TOKEN` (and the optional `SPOTIFY_*` values), save with Ctrl+O and exit with Ctrl+X, then answer `y` to start the bot, or run `noteblock start`. The bot is not started by the bootstrap while `DISCORD_TOKEN` is empty. Leave `POT_PROVIDER_URL` empty.
+
+- `.env` lives in the Debian container; from Termux its path is `$PREFIX/var/lib/proot-distro/containers/debian/rootfs/root/NoteBlock/.env` (older proot-distro versions: `.../installed-rootfs/debian/root/NoteBlock/.env`). Inside Debian it is `/root/NoteBlock/.env`.
+- Cookies (only needed if YouTube asks to "sign in to confirm you're not a bot"): put the exported `cookies.txt` at `/root/NoteBlock/cookies.txt` inside Debian (in Termux: `.../rootfs/root/NoteBlock/cookies.txt`, for example with `scp -P 8022 cookies.txt user@phone-ip:...` or `noteblock shell`) and add `YTDLP_COOKIES_FILE=/root/NoteBlock/cookies.txt` to `.env`. The file is git-ignored (`*cookies*.txt`) and is never touched by updates. See [Troubleshooting](#troubleshooting) for how to export it.
+- Check it with `noteblock status` and `noteblock logs`.
+
+### Phone settings checklist
+
+Android kills background apps aggressively; do these once.
+
+- **Battery: Unrestricted** for both **Termux** and **Termux:Boot** (Settings, Apps, the app, Battery). On Samsung (One UI) this is sufficient: once an app is Unrestricted, Samsung hides it from the "Never sleeping apps" list, which is expected. The bot also takes a wake lock (`termux-wake-lock`) at boot.
+- **Android 14 and newer:** Settings, Developer options, enable **Disable child process restrictions**. Without it Android kills Termux's child processes (the bot, ffmpeg) at random with `[Process completed (signal 9)]`.
+- **Android 12 and 13** (no such option; run from a PC with `adb`, once):
+
+  ```bash
+  adb shell "settings put global settings_enable_monitor_phantom_procs false"
+  adb shell "/system/bin/device_config put activity_manager max_phantom_processes 2147483647"
+  ```
+
+- Keep the phone on a charger, and if your phone has it enable **battery protection** (Samsung: Settings, Battery, Battery protection, "Maximum 85%" or "Basic") so a battery that is always at 100% does not swell. Remove a swollen battery.
+- Disable "Remove permissions if app is unused" for Termux and Termux:Boot, and don't swipe Termux away from recent apps (lock it with the app's lock icon in the recents screen).
+- Wi-Fi: keep it on during sleep (Settings, Wi-Fi, Advanced, "Keep Wi-Fi on during sleep" / turn off power saving for Wi-Fi where offered).
+
+### How deploys work
+
+1. You push to `main`. The `check` job runs (lint, import check, shell script check, Docker build and smoke tests).
+2. The `deploy` job waits for your approval (**Actions**, the run, **Review deployments**, **Approve and deploy**; see [Manual deploy approval](#manual-deploy-approval)).
+3. After approval the job force-pushes the approved commit to the branch `production` (`git push origin HEAD:refs/heads/production --force`).
+4. The phone's updater service runs `git fetch` for `production` every `UPDATE_INTERVAL` seconds (default 60). When the commit differs, it runs `git reset --hard origin/production`, reinstalls the requirements if `requirements.txt` changed, refreshes the Termux-side scripts and restarts the bot. Within a minute of approving, the new version is running. `.env`, cookie files and the venv are not touched (they are git-ignored; there is no `git clean`).
+5. If `pip install` fails, the update is rolled back to the previous commit, logged as an error, and retried on the next cycle.
+
+The repository must be public (or the clone URL must carry credentials), because the phone fetches over plain HTTPS. Don't add branch protection to `production`, the workflow force-pushes it. `noteblock update` checks immediately.
+
+### The noteblock command
+
+Installed by the bootstrap into Termux (`$PREFIX/bin/noteblock`):
+
+| Command | What it does |
+|---|---|
+| `noteblock status` | State of both services (`sv status`) and the last 20 bot log lines. |
+| `noteblock logs` | Follows the bot log (`noteblock logs updater` for the updater). |
+| `noteblock start` / `stop` / `restart` | Controls the bot. `stop` lasts until the next boot or `start`. |
+| `noteblock update` | Checks the `production` branch now and updates and restarts if it moved. |
+| `noteblock edit-env` | Opens the bot's `.env` in nano and offers to restart. |
+| `noteblock ssh-keys` | Fetches the GitHub keys again and re-applies the sshd settings. |
+| `noteblock shell` | Opens a shell inside the Debian container. |
+
+Logs are written by `svlogd` to `$PREFIX/var/log/sv/noteblock/current` and `.../noteblock-updater/current` (rotated automatically).
+
+### How it is put together
+
+- **Boot.** Termux:Boot runs `~/.termux/boot/00-noteblock`: `termux-wake-lock`, then `. $PREFIX/etc/profile` (sets `SVDIR`/`LOGDIR` and, through termux-services, starts the runit supervisor `service-daemon`/`runsvdir`), then `sshd`. runsvdir starts every service that has no `down` file, so the bot and the updater come up by themselves. A fresh install keeps the bot `down` until `DISCORD_TOKEN` is set (`noteblock start` removes the file).
+- **Bot service.** `proot-distro login debian --shared-tmp -- bash /root/NoteBlock/deploy/phone/run-bot.sh` (both `exec`), which ends in `exec .venv/bin/python -m noteblock`. Stopping the service kills proot, and proot's kill-on-exit takes down python and its yt-dlp and ffmpeg children; a `finish` script additionally kills any leftover descendants of the recorded PID.
+- **Updater service.** Runs `noteblock updater-loop` natively in Termux. Each cycle it calls `deploy/phone/update.sh` inside Debian (git and pip run there, so Python and git are the same as for the bot) and reads the exit status: 10 means updated, and then Termux itself runs `sv restart noteblock` (a restart cannot be issued from inside proot, so the updater lives outside it). The bot is only restarted if it is running; the updater never starts a bot you stopped.
+
 ## Deployment
-
-### Heroku
-
-The bot runs as a worker process (no web dyno) in a Docker container. The build is defined in `Dockerfile` and `heroku.yml`. Heroku has no free tier, so a paid dyno (Eco or Basic) is required.
-
-One-time setup:
-
-1. Create the app and switch it to the container stack:
-
-   ```bash
-   heroku create my-noteblock
-   heroku stack:set container -a my-noteblock
-   ```
-
-2. Set the environment variables in the Dashboard (Settings → Config Vars) or from the CLI:
-
-   ```bash
-   heroku config:set -a my-noteblock \
-     DISCORD_TOKEN=... \
-     SPOTIFY_CLIENT_ID=... \
-     SPOTIFY_CLIENT_SECRET=...
-   ```
-
-   `SPOTIFY_*` and `YTDLP_COOKIES` are optional. The Dashboard is easier to use for multi-line cookies.
-
-3. Create a long-lived API token:
-
-   ```bash
-   heroku authorizations:create
-   ```
-
-   The `Token` value in the output is your `HEROKU_API_KEY`.
-
-4. In the GitHub repository, open Settings → Secrets and variables → Actions and add the [secrets](#github-secrets) listed below.
-
-To connect a new GitHub repository, create an empty repository on GitHub (without a README or `.gitignore`) and run:
-
-```bash
-git remote add origin <repository-url>
-git push -u origin main
-```
-
-Add the `HEROKU_API_KEY` and `HEROKU_APP_NAME` secrets first. Without them the deploy job fails.
-
-Logs:
-
-```bash
-heroku logs --tail -a my-noteblock
-```
 
 ### CI/CD pipeline
 
@@ -234,18 +284,17 @@ The workflow **CI/CD** (`.github/workflows/deploy.yml`) runs on pushes to `main`
 4. `ruff format --check .` (formatting).
 5. Import check: `python -c "import noteblock.bot, noteblock.player, noteblock.sources"`.
 6. Check that the `bgutil-ytdlp-pot-provider` version in `requirements.txt` equals `BGUTIL_VERSION` in the `Dockerfile`.
-7. `docker build -t noteblock .`
-8. Smoke test: runs the container's own startup (`docker-entrypoint.sh`) with a command that pings the PO token provider, so the build fails if the provider doesn't start. No secrets are needed.
-9. Smoke test (informational, never fails the build): asks the provider for a PO token, which needs YouTube to be reachable from the runner.
+7. `bash -n` and `shellcheck` on the shell scripts (`docker-entrypoint.sh`, `deploy/phone/`).
+8. `docker build -t noteblock .`
+9. Smoke test: runs the container's own startup (`docker-entrypoint.sh`) with a command that pings the PO token provider, so the build fails if the provider doesn't start. No secrets are needed.
+10. Smoke test (informational, never fails the build): asks the provider for a PO token, which needs YouTube to be reachable from the runner.
 
-**`deploy` job** (runs after `check` passes, and only for pushes or manual dispatch on `main`, never for pull requests). It uses the `production` environment, so it waits for manual approval before it starts (see [Manual deploy approval](#manual-deploy-approval)). Once approved:
+**`deploy` job** (runs after `check` passes, and only for pushes or manual dispatch on `main`, never for pull requests). It uses the `production` environment, so it waits for manual approval before it starts (see [Manual deploy approval](#manual-deploy-approval)). It has `contents: write` permission and needs no other secrets. Once approved:
 
-1. Verify that `HEROKU_API_KEY` and `HEROKU_APP_NAME` are set; fail with an error message otherwise.
-2. Check out the repository with full history.
-3. Install the Heroku CLI.
-4. `heroku stack:set container -a "$HEROKU_APP_NAME"`
-5. Force-push `HEAD` to the `main` branch of the Heroku git remote, which triggers the container build.
-6. `heroku ps:scale worker=1`, so the worker starts automatically.
+1. Check out the repository with full history.
+2. Force-push `HEAD` (the approved commit) to the `production` branch: `git push origin HEAD:refs/heads/production --force`.
+
+The phone (or anything else) that follows `production` takes it from there; see [How deploys work](#how-deploys-work).
 
 #### Manual deploy approval
 
@@ -262,21 +311,29 @@ To deploy:
 1. Open **Actions** and select the workflow run.
 2. Click **Review deployments**, check `production` and click **Approve and deploy**.
 
-The `HEROKU_API_KEY` and `HEROKU_APP_NAME` secrets can stay repository secrets, because environment jobs can read them. You can also move them into the `production` environment secrets if you want them available only to approved deploys.
+If the job is refused with a message about workflows permission, check Settings, Actions, General, Workflow permissions (read and write permissions must be allowed for the job's `permissions: contents: write` to apply).
 
-### GitHub secrets
+### Alternative: Heroku (legacy)
 
-| Secret | Description |
-|---|---|
-| `HEROKU_API_KEY` | Token from `heroku authorizations:create`. |
-| `HEROKU_APP_NAME` | Heroku app name (for example `my-noteblock`). |
+The bot also runs on Heroku as a worker process (no web dyno) in a Docker container, built from `Dockerfile` and `heroku.yml`. Heroku has no free tier (Eco or Basic dyno), and YouTube often blocks Heroku's data-center IP addresses, so cookies and the PO token provider that the Docker image starts (see [Troubleshooting](#troubleshooting)) are usually necessary. The CI/CD workflow no longer deploys to Heroku; to use it, deploy the `production` branch yourself or restore the Heroku steps in `deploy.yml`.
+
+```bash
+heroku create my-noteblock
+heroku stack:set container -a my-noteblock
+heroku config:set -a my-noteblock DISCORD_TOKEN=... SPOTIFY_CLIENT_ID=... SPOTIFY_CLIENT_SECRET=...
+git push heroku production:main        # builds the container
+heroku ps:scale worker=1 -a my-noteblock
+heroku logs --tail -a my-noteblock
+```
+
+`SPOTIFY_*`, `YTDLP_COOKIES_B64` and the other variables from [Configuration](#configuration) are set the same way with `heroku config:set`.
 
 ## Troubleshooting
 
 **YouTube: "Sign in to confirm you're not a bot".**
 When YouTube shows this check, the bot stops contacting YouTube for 10 minutes (a circuit breaker, logged once as a warning). In that time Spotify tracks, albums, playlists, artists and plain-text queries are played from SoundCloud instead: the first search result that is longer than 35 seconds, is not a 30-second preview and, when the duration is known (Spotify), is within 15 seconds of it. If SoundCloud has no suitable match the track is skipped. Direct YouTube links and YouTube channels are rejected or skipped, with one notice per server for each block window; SoundCloud links keep working and the queue is not cleared. After 10 minutes YouTube is tried again. To make YouTube work again, refresh the cookies as described below.
 
-YouTube often blocks data-center IP addresses, including Heroku's. Export your browser cookies to a `cookies.txt` file in Netscape format while logged in to YouTube (for example with the "Get cookies.txt LOCALLY" extension) and paste the entire file contents into the `YTDLP_COOKIES` variable. Use a dedicated throwaway account: the cookies grant access to the account, so treat them like a password and never commit them. Cookies expire over time; export them again when that happens.
+YouTube often blocks data-center IP addresses, including Heroku's. On the phone, a residential IP address usually avoids the block. Export your browser cookies to a `cookies.txt` file in Netscape format while logged in to YouTube (for example with the "Get cookies.txt LOCALLY" extension) and paste the entire file contents into the `YTDLP_COOKIES` variable (on the phone, put the file on disk and set `YTDLP_COOKIES_FILE` instead). Use a dedicated throwaway account: the cookies grant access to the account, so treat them like a password and never commit them. Cookies expire over time; export them again when that happens.
 
 Web forms (such as the Heroku Dashboard) can turn the tabs in `cookies.txt` into spaces or change the newlines, which breaks the file. The bot repairs the common cases, but the reliable way is to set `YTDLP_COOKIES_B64` instead, which holds the base64-encoded file and survives any form:
 
