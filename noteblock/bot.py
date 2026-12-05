@@ -15,6 +15,15 @@ from discord.ext import commands
 from dotenv import load_dotenv
 
 from . import cache, sources
+from .filters import (
+    BASS_RANGE,
+    NIGHTCORE_RANGE,
+    NO_FILTERS,
+    PAN_RANGE,
+    TEMPO_RANGE,
+    TREBLE_RANGE,
+    VAPORWAVE_RANGE,
+)
 from .panel import PlayerControls
 from .player import EMBED_COLOR, GuildPlayer, fmt_duration, loading_text, track_link
 
@@ -278,6 +287,105 @@ class Music(commands.Cog):
         elif interaction.guild.voice_client:
             await interaction.guild.voice_client.disconnect(force=True)
         await interaction.response.send_message("Stopped. Bye!")
+
+    # ------------------------------------------------------------------ /filter
+
+    filter_group = app_commands.Group(
+        name="filter", description="Audio filters, applied live", guild_only=True
+    )
+
+    async def _filter_player(self, interaction: discord.Interaction) -> GuildPlayer | None:
+        """The player whose filters this member may change, else None (already answered)."""
+        player = self.bot.players.get(interaction.guild_id)
+        vc = interaction.guild.voice_client
+        if player is None or not isinstance(vc, discord.VoiceClient):
+            await interaction.response.send_message("Nothing is playing right now.", ephemeral=True)
+            return None
+        voice = getattr(interaction.user, "voice", None)
+        if voice is None or voice.channel != vc.channel:
+            await interaction.response.send_message(
+                "Join my voice channel to change the filters.", ephemeral=True
+            )
+            return None
+        return player
+
+    async def _filter_set(self, interaction: discord.Interaction, message: str, **changes) -> None:
+        player = await self._filter_player(interaction)
+        if player is None:
+            return
+        await player.set_filters(player.filters.with_(**changes))
+        await interaction.response.send_message(message)
+
+    @filter_group.command(name="bassboost", description="Boost the bass (0 turns it off)")
+    @app_commands.describe(level="Boost in dB, 0 = off")
+    async def filter_bass(
+        self, interaction: discord.Interaction, level: app_commands.Range[int, *BASS_RANGE]
+    ) -> None:
+        msg = f"Bassboost set to {level} dB." if level else "Bassboost off."
+        await self._filter_set(interaction, msg, bass=level)
+
+    @filter_group.command(name="treble", description="Boost the treble (0 turns it off)")
+    @app_commands.describe(level="Boost in dB, 0 = off")
+    async def filter_treble(
+        self, interaction: discord.Interaction, level: app_commands.Range[int, *TREBLE_RANGE]
+    ) -> None:
+        msg = f"Treble set to {level} dB." if level else "Treble off."
+        await self._filter_set(interaction, msg, treble=level)
+
+    @filter_group.command(name="nightcore", description="Faster and higher pitched")
+    @app_commands.describe(speed="Speed factor, 1.0 or empty = off")
+    async def filter_nightcore(
+        self,
+        interaction: discord.Interaction,
+        speed: app_commands.Range[float, *NIGHTCORE_RANGE] = 1.0,
+    ) -> None:
+        msg = f"Nightcore set to x{speed:g}." if speed > 1.0 else "Nightcore off."
+        await self._filter_set(interaction, msg, rate=speed)
+
+    @filter_group.command(name="vaporwave", description="Slower and lower pitched")
+    @app_commands.describe(speed="Speed factor, 1.0 or empty = off")
+    async def filter_vaporwave(
+        self,
+        interaction: discord.Interaction,
+        speed: app_commands.Range[float, *VAPORWAVE_RANGE] = 1.0,
+    ) -> None:
+        msg = f"Vaporwave set to x{speed:g}." if speed < 1.0 else "Vaporwave off."
+        await self._filter_set(interaction, msg, rate=speed)
+
+    @filter_group.command(name="speed", description="Change the tempo, keeping the pitch")
+    @app_commands.describe(value="Tempo factor, 1.0 = normal")
+    async def filter_speed(
+        self, interaction: discord.Interaction, value: app_commands.Range[float, *TEMPO_RANGE]
+    ) -> None:
+        msg = f"Speed set to x{value:g}." if value != 1.0 else "Speed back to normal."
+        await self._filter_set(interaction, msg, tempo=value)
+
+    @filter_group.command(name="8d", description="Pan the sound around your head")
+    @app_commands.describe(hz="Rotations per second, 0 = off")
+    async def filter_8d(
+        self,
+        interaction: discord.Interaction,
+        hz: app_commands.Range[float, *PAN_RANGE] = 0.2,
+    ) -> None:
+        msg = f"8D set to {hz:g} Hz." if hz else "8D off."
+        await self._filter_set(interaction, msg, pan_hz=hz)
+
+    @filter_group.command(name="reset", description="Turn all filters off")
+    async def filter_reset(self, interaction: discord.Interaction) -> None:
+        player = await self._filter_player(interaction)
+        if player is None:
+            return
+        await player.set_filters(NO_FILTERS)
+        await interaction.response.send_message("All filters off.")
+
+    @filter_group.command(name="show", description="Show the active filters")
+    async def filter_show(self, interaction: discord.Interaction) -> None:
+        player = self.bot.players.get(interaction.guild_id)
+        lines = player.filters.describe() if player else []
+        text = "Active filters:\n" + "\n".join(f"- {line}" for line in lines)
+        await interaction.response.send_message(
+            text if lines else "No filters are active.", ephemeral=True
+        )
 
 
 def main() -> None:
