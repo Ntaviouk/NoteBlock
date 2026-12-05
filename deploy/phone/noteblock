@@ -1,0 +1,193 @@
+#!/data/data/com.termux/files/usr/bin/bash
+# noteblock: control the NoteBlock bot on this phone (Termux side). Installed into $PREFIX/bin.
+set -u
+
+PREFIX="${PREFIX:-/data/data/com.termux/files/usr}"
+export SVDIR="${SVDIR:-$PREFIX/var/service}"
+LOGROOT="${LOGDIR:-$PREFIX/var/log}/sv"
+DISTRO=debian
+APP=/root/NoteBlock # inside Debian
+
+log() { printf '%s [noteblock] %s\n' "$(date '+%F %T')" "$*"; }
+die() {
+    echo "noteblock: $*" >&2
+    exit 1
+}
+
+# Termux path of the Debian rootfs (new proot-distro keeps it under containers/, old under installed-rootfs/)
+rootfs() {
+    local base="$PREFIX/var/lib/proot-distro" r
+    for r in "$base/containers/$DISTRO/rootfs" "$base/installed-rootfs/$DISTRO"; do
+        if [ -d "$r/root" ]; then
+            echo "$r"
+            return
+        fi
+    done
+    return 1
+}
+env_file() { echo "$(rootfs)$APP/.env"; }
+in_debian() { proot-distro login "$DISTRO" --shared-tmp -- "$@"; }
+has_token() { grep -Eq "^DISCORD_TOKEN=[\"']?[^\"'[:space:]]" "$(env_file)" 2>/dev/null; }
+bot_running() { sv status noteblock 2>/dev/null | grep -q '^run:'; }
+
+# service-daemon (runsvdir) is not running until a Termux session has been opened after boot/install
+need_daemon() {
+    [ -d "$SVDIR/noteblock" ] || die "service not installed; run bootstrap.sh again"
+    sv status noteblock >/dev/null 2>&1 || die "the service supervisor is not running; run: service-daemon start (or open a new Termux session) and retry"
+}
+
+require_token() {
+    has_token || die "DISCORD_TOKEN is empty; run: noteblock edit-env"
+}
+
+# One update cycle: git/pip inside Debian, restart natively. Returns 0 (no change / handled), 1 (error).
+do_update() {
+    local rc
+    in_debian bash "$APP/deploy/phone/update.sh"
+    rc=$?
+    case "$rc" in
+        0) return 0 ;;
+        10)
+            # Refresh the Termux-side files (this CLI, services, boot script) from the new checkout.
+            bash "$(rootfs)$APP/deploy/phone/install-termux.sh" --quiet || log "WARNING: install-termux.sh failed"
+            if bot_running; then
+                log "restarting the bot"
+                sv restart noteblock
+            else
+                log "the bot is not running; not starting it"
+            fi
+            return 10
+            ;;
+        *)
+            log "update failed (status $rc)"
+            return 1
+            ;;
+    esac
+}
+
+updater_interval() {
+    local v="${UPDATE_INTERVAL:-}"
+    if [ -z "$v" ]; then
+        v=$(sed -n 's/^UPDATE_INTERVAL=\([0-9]*\).*/\1/p' "$(env_file)" 2>/dev/null | tail -n 1)
+    fi
+    case "$v" in '' | *[!0-9]*) v=60 ;; esac
+    [ "$v" -ge 10 ] || v=10
+    echo "$v"
+}
+
+cmd_updater_loop() {
+    log "updater started (interval $(updater_interval)s)"
+    while :; do
+        do_update
+        if [ $? -eq 10 ]; then
+            log "updated; re-executing to pick up a new version of this script"
+            exec "$PREFIX/bin/noteblock" updater-loop
+        fi
+        sleep "$(updater_interval)"
+    done
+}
+
+cmd_status() {
+    sv status noteblock noteblock-updater
+    echo
+    echo "--- bot log (last 20 lines) ---"
+    tail -n 20 "$LOGROOT/noteblock/current" 2>/dev/null || echo "(no log yet)"
+    echo
+    echo "--- updater log (last 5 lines) ---"
+    tail -n 5 "$LOGROOT/noteblock-updater/current" 2>/dev/null || echo "(no log yet)"
+}
+
+cmd_logs() {
+    case "${1:-bot}" in
+        updater) exec tail -n 50 -F "$LOGROOT/noteblock-updater/current" ;;
+        *) exec tail -n 50 -F "$LOGROOT/noteblock/current" ;;
+    esac
+}
+
+cmd_start() {
+    need_daemon
+    require_token
+    rm -f "$SVDIR/noteblock/down"
+    sv up noteblock
+}
+
+cmd_stop() { # until the next boot / `noteblock start`; the updater keeps running but won't start it
+    need_daemon
+    sv down noteblock
+}
+
+cmd_restart() {
+    need_daemon
+    require_token
+    rm -f "$SVDIR/noteblock/down"
+    sv restart noteblock
+}
+
+cmd_update() {
+    do_update
+    case $? in
+        0) ;;
+        10) log "updated" ;;
+        *) return 1 ;;
+    esac
+}
+
+cmd_edit_env() {
+    local f before after
+    f=$(env_file) || die "Debian is not installed; run bootstrap.sh"
+    [ -f "$f" ] || die "$f does not exist; run bootstrap.sh"
+    before=$(cksum <"$f")
+    "${EDITOR:-nano}" "$f" || return 1
+    after=$(cksum <"$f")
+    [ "$before" != "$after" ] || {
+        echo "no changes"
+        return 0
+    }
+    if ! has_token; then
+        echo "DISCORD_TOKEN is still empty."
+    elif bot_running; then
+        read -r -p "Restart the bot now to apply the changes? [y/N] " a
+        case "$a" in y | Y) cmd_restart ;; esac
+    else
+        read -r -p "Start the bot now? [y/N] " a
+        case "$a" in y | Y) cmd_start ;; esac
+    fi
+}
+
+cmd_ssh_keys() { bash "$(rootfs)$APP/deploy/phone/ssh-setup.sh" "$@"; }
+
+cmd_shell() { exec proot-distro login "$DISTRO" --shared-tmp; }
+
+usage() {
+    cat <<'USAGE'
+Usage: noteblock <command>
+
+  status      state of the bot and updater services and the last log lines
+  logs        follow the bot log (`noteblock logs updater` for the updater)
+  start       start the bot (needs DISCORD_TOKEN in .env)
+  stop        stop the bot (it starts again after a reboot)
+  restart     restart the bot
+  update      check the production branch now and update + restart if it moved
+  edit-env    edit the bot's .env in nano (EDITOR to change it)
+  ssh-keys    re-fetch authorized_keys from GitHub and re-apply the sshd settings
+  shell       open a shell inside the Debian container
+USAGE
+}
+
+case "${1:-help}" in
+    status) cmd_status ;;
+    logs) shift; cmd_logs "$@" ;;
+    start) cmd_start ;;
+    stop) cmd_stop ;;
+    restart) cmd_restart ;;
+    update) cmd_update ;;
+    edit-env) cmd_edit_env ;;
+    ssh-keys) shift; cmd_ssh_keys "$@" ;;
+    shell) cmd_shell ;;
+    updater-loop) cmd_updater_loop ;;
+    help | -h | --help) usage ;;
+    *)
+        usage >&2
+        exit 2
+        ;;
+esac

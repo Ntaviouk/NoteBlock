@@ -1,0 +1,36 @@
+#!/data/data/com.termux/files/usr/bin/sh
+# Runs after the bot exits or is stopped: kill anything of the bot that is still alive (yt-dlp,
+# ffmpeg), found through the PID that run-bot.sh recorded. PIDs inside proot are real host PIDs.
+PREFIX="${PREFIX:-/data/data/com.termux/files/usr}"
+PATH="$PREFIX/bin:$PATH"
+export PATH
+
+base="$PREFIX/var/lib/proot-distro"
+rootfs=""
+for r in "$base/containers/debian/rootfs" "$base/installed-rootfs/debian"; do
+    if [ -d "$r/root" ]; then
+        rootfs="$r"
+        break
+    fi
+done
+[ -n "$rootfs" ] || exit 0
+pidfile="$rootfs/root/NoteBlock/.run/bot.pid"
+[ -f "$pidfile" ] || exit 0
+pid=$(cat "$pidfile" 2>/dev/null)
+rm -f "$pidfile"
+case "$pid" in '' | *[!0-9]*) exit 0 ;; esac
+
+tree() { # $1 and all of its descendants
+    echo "$1"
+    for child in $(ps -A -o pid= -o ppid= 2>/dev/null | while read -r p pp; do [ "$pp" = "$1" ] && echo "$p"; done); do
+        tree "$child"
+    done
+}
+kill -0 "$pid" 2>/dev/null || exit 0
+pids=$(tree "$pid")
+# shellcheck disable=SC2086
+kill -TERM $pids 2>/dev/null
+sleep 2
+# shellcheck disable=SC2086
+kill -KILL $pids 2>/dev/null
+exit 0

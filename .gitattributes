@@ -1,2 +1,4 @@
 * text=auto eol=lf
 *.png binary
+*.sh text eol=lf
+deploy/phone/** text eol=lf

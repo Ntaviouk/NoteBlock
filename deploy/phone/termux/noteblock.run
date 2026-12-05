@@ -1,0 +1,23 @@
+#!/data/data/com.termux/files/usr/bin/sh
+# runit service "noteblock": the bot inside the Debian proot.
+exec 2>&1
+PREFIX="${PREFIX:-/data/data/com.termux/files/usr}"
+HOME="${HOME:-/data/data/com.termux/files/home}"
+TMPDIR="${TMPDIR:-$PREFIX/tmp}"
+PATH="$PREFIX/bin:$PATH"
+export PREFIX HOME TMPDIR PATH
+mkdir -p "$TMPDIR"
+
+# Crash-loop throttle (runit restarts after 1 s): wait if the last start was under 30 s ago.
+state="$PREFIX/var/run/noteblock-last-start"
+now=$(date +%s)
+last=$(cat "$state" 2>/dev/null || echo 0)
+if [ $((now - last)) -lt 30 ]; then
+    echo "noteblock: restarted within 30 s of the last start; waiting 15 s"
+    sleep 15
+fi
+date +%s >"$state"
+
+# proot-distro execs proot, and proot's kill-on-exit kills the whole guest process tree when the
+# service is stopped.
+exec proot-distro login debian --shared-tmp -- bash /root/NoteBlock/deploy/phone/run-bot.sh

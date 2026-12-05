@@ -1,0 +1,18 @@
+#!/data/data/com.termux/files/usr/bin/sh
+# Termux:Boot script (installed as ~/.termux/boot/00-noteblock).
+PREFIX="${PREFIX:-/data/data/com.termux/files/usr}"
+HOME="${HOME:-/data/data/com.termux/files/home}"
+PATH="$PREFIX/bin:$PATH"
+export PREFIX HOME PATH
+
+termux-wake-lock # keep the CPU awake (the bot streams audio all night)
+
+# Sets SVDIR/LOGDIR and, through profile.d/start-services.sh (termux-services), starts the runit
+# supervisor (service-daemon -> runsvdir). runsvdir starts every service that has no "down" file
+# within a few seconds, so the bot and the updater come up on their own.
+# shellcheck disable=SC1091
+. "$PREFIX/etc/profile"
+export SVDIR="${SVDIR:-$PREFIX/var/service}" LOGDIR="${LOGDIR:-$PREFIX/var/log}"
+service-daemon start >/dev/null 2>&1 || true # no-op if profile already started it
+
+sshd # remote admin, port 8022

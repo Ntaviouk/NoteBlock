@@ -1,0 +1,13 @@
+#!/data/data/com.termux/files/usr/bin/sh
+# svlogd logger for a service; the log goes to $PREFIX/var/log/sv/<service>/current
+PREFIX="${PREFIX:-/data/data/com.termux/files/usr}"
+PATH="$PREFIX/bin:$PATH"
+export PATH
+dir="${PWD%/*}" # <svdir>/<service>/log -> <svdir>/<service>
+service="${dir##*/}"
+logdir="$PREFIX/var/log/sv/$service"
+mkdir -p "$logdir"
+case "$service" in
+    noteblock) exec svlogd -tt "$logdir" ;; # the bot's own lines have no timestamp for ffmpeg etc.
+    *) exec svlogd "$logdir" ;;             # the updater timestamps its own lines
+esac

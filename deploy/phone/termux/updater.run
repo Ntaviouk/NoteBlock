@@ -1,0 +1,11 @@
+#!/data/data/com.termux/files/usr/bin/sh
+# runit service "noteblock-updater": polls the production branch (see `noteblock updater-loop`).
+exec 2>&1
+PREFIX="${PREFIX:-/data/data/com.termux/files/usr}"
+HOME="${HOME:-/data/data/com.termux/files/home}"
+TMPDIR="${TMPDIR:-$PREFIX/tmp}"
+PATH="$PREFIX/bin:$PATH"
+export PREFIX HOME TMPDIR PATH
+mkdir -p "$TMPDIR"
+sleep 20 # let the bot and the network come up first
+exec noteblock updater-loop
