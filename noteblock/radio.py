@@ -10,13 +10,16 @@ offered in the panel's dropdown (the panel itself is in ``radio_ui.py``).
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
+import os
 import random
 import re
 import subprocess
 import threading
 import time
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
 
 import aiohttp
 import discord
@@ -28,9 +31,13 @@ from .player import BufferedOpusAudio, GuildPlayer
 log = logging.getLogger(__name__)
 
 USER_AGENT = "NoteBlock/1.0 (+https://github.com/Ntaviouk/NoteBlock)"
-SERVERS_URL = "https://all.api.radio-browser.info/json/servers"
-FALLBACK_SERVER = "de1.api.radio-browser.info"
-API_TIMEOUT = aiohttp.ClientTimeout(total=10)
+ANY_SERVER = "all.api.radio-browser.info"  # DNS round-robin over the working mirrors
+KNOWN_SERVERS = ("de1.api.radio-browser.info", "de2.api.radio-browser.info")
+SERVERS_TTL = 3600  # seconds the mirror list is reused
+TRY_TIMEOUT = 4  # seconds one mirror gets
+TOTAL_BUDGET = 12  # seconds all the tries of a request may take
+OFFLINE_RETRY = 60  # seconds before the API is tried again after the disk copy was used
+UNREACHABLE = "Radio Browser isn't reachable right now. Try again later."
 POPULAR_POOL = 500  # the most voted stations a random pick is made from
 POPULAR_TTL = 30 * 60  # seconds the pool is reused
 LIST_SIZE = 25  # stations in the panel's dropdown (Discord's limit)
@@ -124,55 +131,146 @@ def country_params(country: str) -> dict[str, str]:
     return {"countrycode": code} if code else {"country": country}
 
 
-class RadioBrowser:
-    """Minimal client of the Radio Browser API (https://api.radio-browser.info)."""
+class RadioUnavailable(RadioError):
+    """Every Radio Browser mirror failed."""
 
-    def __init__(self, session: aiohttp.ClientSession | None) -> None:
+
+def _matches(station: Station, name: str, tag: str, params: dict[str, str]) -> bool:
+    """The local counterpart of a Radio Browser search (case-insensitive substrings)."""
+    if name and name.casefold() not in station.name.casefold():
+        return False
+    if tag and not any(tag.casefold() in t.casefold() for t in station.tags):
+        return False
+    if "countrycode" in params and station.countrycode != params["countrycode"]:
+        return False
+    return not (
+        "country" in params and params["country"].casefold() not in station.country.casefold()
+    )
+
+
+def _cache_path() -> Path:
+    base = os.getenv("NOTEBLOCK_CACHE_DIR")
+    return (
+        Path(base) / "radio_pool.json"
+        if base
+        else Path.home() / ".cache" / "noteblock" / "radio_pool.json"
+    )
+
+
+class RadioBrowser:
+    """Minimal client of the Radio Browser API (https://api.radio-browser.info).
+
+    The directory is mirrored and the mirrors are flaky, so a request tries them one after the
+    other. The popular stations are also kept on disk; when no mirror answers, searches and random
+    picks are served from that copy (``offline`` tells the caller).
+    """
+
+    def __init__(
+        self, session: aiohttp.ClientSession | None, cache_file: Path | None = None
+    ) -> None:
         self.session = session
+        self.cache_file = cache_file or _cache_path()
+        self.offline = False  # the last answer came from the disk copy
         self._servers: list[str] = []
+        self._servers_at = float("-inf")  # when the list was fetched (monotonic)
+        self._servers_retry = 0.0  # no new attempt before this time
+        self._good: str | None = None  # the mirror that answered last
         self._pool: list[Station] = []
         self._pool_at = 0.0
+        self._disk: list[Station] | None = None  # the disk copy, loaded once
 
-    async def _discover(self) -> list[str]:
-        """The API servers (the directory is mirrored); the fallback if the list isn't reachable."""
+    # -- mirrors
+
+    async def _discover(self, deadline: float) -> None:
+        """Refresh the list of API servers (at most once per SERVERS_TTL; failures are quiet)."""
+        now = time.monotonic()
+        if (self._servers and now - self._servers_at < SERVERS_TTL) or now < self._servers_retry:
+            return
         try:
-            async with self.session.get(
-                SERVERS_URL, headers={"User-Agent": USER_AGENT}, timeout=API_TIMEOUT
-            ) as resp:
-                resp.raise_for_status()
-                rows = await resp.json(content_type=None)
+            rows = await self._fetch(ANY_SERVER, "/json/servers", None, deadline)
             names = {str(r.get("name", "")).lower() for r in rows if isinstance(r, dict)}
             servers = sorted(n for n in names if _HOST.match(n))
-        except (aiohttp.ClientError, TimeoutError, ValueError) as e:
-            log.info("Radio Browser server list unavailable (%s); using %s", e, FALLBACK_SERVER)
-            servers = []
-        return servers or [FALLBACK_SERVER]
+        except (RadioUnavailable, TypeError) as e:
+            log.info("Radio Browser server list unavailable (%s)", e)
+            self._servers_retry = time.monotonic() + 60
+            return
+        if servers:
+            self._servers, self._servers_at = servers, time.monotonic()
+
+    async def _fetch(self, host: str, path: str, params: dict | None, deadline: float):
+        """One try on one mirror: the decoded JSON, RadioUnavailable on any failure."""
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise RadioUnavailable("out of time")
+        try:
+            async with self.session.get(
+                f"https://{host}{path}",
+                params=params,
+                headers={"User-Agent": USER_AGENT},
+                timeout=aiohttp.ClientTimeout(total=min(TRY_TIMEOUT, left)),
+            ) as resp:
+                resp.raise_for_status()
+                return await resp.json(content_type=None)
+        except (aiohttp.ClientError, TimeoutError, ValueError, OSError) as e:
+            raise RadioUnavailable(f"{host}: {e}") from e
 
     async def _get(self, path: str, params: dict | None = None):
-        """GET ``path`` from a random mirror; another mirror is tried once if it fails."""
+        """GET ``path`` from the mirrors (the last good one first) until one answers."""
         if self.session is None:
             raise RadioError("The radio is not available.")
-        if not self._servers:
-            self._servers = await self._discover()
-        servers = random.sample(self._servers, k=min(2, len(self._servers)))
-        if len(servers) < 2 and servers[0] != FALLBACK_SERVER:
-            servers.append(FALLBACK_SERVER)
+        deadline = time.monotonic() + TOTAL_BUDGET
+        await self._discover(deadline)
+        hosts = list(dict.fromkeys([ANY_SERVER, *self._servers, *KNOWN_SERVERS]))
+        random.shuffle(hosts)
+        if self._good in hosts:
+            hosts.remove(self._good)
+            hosts.insert(0, self._good)
         error: Exception | None = None
-        for host in servers:
+        for host in hosts:
             try:
-                async with self.session.get(
-                    f"https://{host}{path}",
-                    params=params,
-                    headers={"User-Agent": USER_AGENT},
-                    timeout=API_TIMEOUT,
-                ) as resp:
-                    resp.raise_for_status()
-                    return await resp.json(content_type=None)
-            except (aiohttp.ClientError, TimeoutError, ValueError) as e:
-                log.info("Radio Browser request to %s failed: %s", host, e)
+                data = await self._fetch(host, path, params, deadline)
+            except RadioUnavailable as e:
+                log.info("Radio Browser request failed: %s", e)
                 error = e
-        self._servers = []  # look the mirrors up again next time
-        raise RadioError("Radio Browser isn't reachable right now. Try again later.") from error
+                if time.monotonic() >= deadline:
+                    break
+                continue
+            self._good = host
+            return data
+        self._servers_at = float("-inf")  # look the mirrors up again next time
+        raise RadioUnavailable(UNREACHABLE) from error
+
+    # -- disk copy
+
+    def _save_pool(self, stations: list[Station]) -> None:
+        data = {"saved": time.time(), "stations": [asdict(s) for s in stations]}
+        try:
+            self.cache_file.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self.cache_file.with_suffix(".tmp")
+            tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+            tmp.replace(self.cache_file)
+        except OSError as e:
+            log.warning("Can't save the radio cache: %s", e)
+
+    def _load_pool(self) -> list[Station]:
+        """The stations saved on disk (empty if there is no usable copy)."""
+        if self._disk is None:
+            self._disk = []
+            try:
+                rows = json.loads(self.cache_file.read_text(encoding="utf-8"))["stations"]
+                for row in rows:
+                    row["tags"] = tuple(row.get("tags") or ())
+                    self._disk.append(Station(**row))
+            except (OSError, ValueError, KeyError, TypeError) as e:
+                if not isinstance(e, FileNotFoundError):
+                    log.warning("Can't read the radio cache: %s", e)
+                self._disk = []
+        return self._disk
+
+    def _offline_pool(self) -> list[Station]:
+        return self._pool or self._load_pool()
+
+    # -- queries
 
     async def search(
         self,
@@ -183,7 +281,29 @@ class RadioBrowser:
         order: str = "clickcount",
         limit: int = LIST_SIZE,
     ) -> list[Station]:
-        """Working stations (by popularity, or ``order="random"``); one per station name."""
+        """Working stations (by popularity, or ``order="random"``); one per station name.
+
+        With no mirror reachable the saved popular stations are filtered instead.
+        """
+        try:
+            found = await self._search_api(name, tag, country, order, limit)
+        except RadioUnavailable:
+            pool = self._offline_pool()
+            if not pool:
+                self.offline = False
+                raise
+            self.offline = True
+            params = country_params(country)
+            found = [s for s in pool if _matches(s, name.strip(), tag.strip(), params)]
+            if order == "random":
+                random.shuffle(found)
+            return found[:limit]
+        self.offline = False
+        return found
+
+    async def _search_api(
+        self, name: str, tag: str, country: str, order: str, limit: int
+    ) -> list[Station]:
         params: dict[str, str | int] = {
             "hidebroken": "true",
             "lastcheckok": 1,
@@ -213,17 +333,34 @@ class RadioBrowser:
 
     async def popular(self) -> list[Station]:
         """The most voted stations (cached for a while): the pool of random picks."""
-        if not self._pool or time.monotonic() - self._pool_at > POPULAR_TTL:
-            self._pool = await self.search(order="votes", limit=POPULAR_POOL)
-            self._pool_at = time.monotonic()
-        return self._pool
+        if self._pool and time.monotonic() - self._pool_at <= POPULAR_TTL:
+            self.offline = False
+            return self._pool
+        try:
+            pool = await self._search_api("", "", "", "votes", POPULAR_POOL)
+        except RadioUnavailable:
+            pool = self._offline_pool()
+            if not pool:
+                self.offline = False
+                raise
+            self.offline = True
+            self._pool, self._pool_at = pool, time.monotonic() - POPULAR_TTL + OFFLINE_RETRY
+            return pool
+        self.offline = False
+        if pool:
+            self._pool, self._pool_at = pool, time.monotonic()
+            self._disk = pool
+            await asyncio.to_thread(self._save_pool, pool)
+        return pool
 
     async def random_list(self, count: int = LIST_SIZE) -> list[Station]:
         pool = await self.popular()
         return random.sample(pool, k=min(count, len(pool)))
 
     async def click(self, station: Station) -> None:
-        """Count a listen (the API asks clients to do it); best effort."""
+        """Count a listen (the API asks clients to do it); best effort, skipped when offline."""
+        if self.offline:
+            return
         try:
             await self._get(f"/json/url/{station.uuid}")
         except RadioError:
@@ -281,6 +418,7 @@ class RadioSession:
     history: list[Station] = field(default_factory=list)
     cursor: int = -1  # index in `history` of the station that plays
     source: RadioAudio | None = None
+    offline: bool = False  # the stations come from the saved copy, not from the API
 
     def __post_init__(self) -> None:
         self._token = 0  # identifies the stream whose end is meant (see _after)
@@ -434,6 +572,7 @@ class RadioSession:
             self.set_list(stations, criteria)
             self._push(station)
             self._failures = 0
+            self.offline = self.browser.offline
             await self.show_panel(reply)
             self._spawn(self.browser.click(station), "click")
             return station
@@ -514,6 +653,7 @@ class RadioSession:
     async def new_list(self) -> list[Station]:
         """A fresh random list for the dropdown (of the current search, if there is one)."""
         found = await self._candidates()
+        self.offline = self.browser.offline
         self.set_list(found, self.criteria)
         return self.stations
 
@@ -604,6 +744,7 @@ __all__ = [
     "RadioBrowser",
     "RadioError",
     "RadioSession",
+    "RadioUnavailable",
     "Station",
     "country_params",
 ]

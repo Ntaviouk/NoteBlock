@@ -93,7 +93,7 @@ class RadioPanel(Panel):
             status=status,
             show_next=False,
             filter_text=getattr(self.player, "filter_label", None),
-            status_note=f"HIST  {hist}",
+            status_note=f"HIST  {hist}" + ("  OFFLINE" if session.offline else ""),
             fields=fields,
             kind="radio",
             paused=paused,
@@ -172,9 +172,11 @@ class SearchModal(SafeErrors, discord.ui.Modal, title="Search stations"):
         if not found:
             await _reply(interaction, NO_STATIONS)
             return
+        radio.offline = radio.browser.offline
         radio.set_list(found, criteria)
         await radio.refresh_panel()
-        await _reply(interaction, f"{len(found)} stations found. Pick one from the list.")
+        note = " (from the offline cache)" if radio.offline else ""
+        await _reply(interaction, f"{len(found)} stations found{note}. Pick one from the list.")
 
     async def on_error(self, interaction: discord.Interaction, error: Exception) -> None:
         if is_expired(error):
