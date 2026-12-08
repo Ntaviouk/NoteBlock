@@ -340,6 +340,27 @@ class Music(commands.Cog):
         country: str | None = None,
         genre: str | None = None,
     ) -> None:
+        try:
+            await self._radio(interaction, query, country, genre)
+        except (aiohttp.ClientError, OSError, TimeoutError) as e:  # network trouble (DNS, ...)
+            log.warning("/radio failed on a network error: %s", e)
+            try:
+                if interaction.response.is_done():
+                    await interaction.followup.send("Network problem. Try again in a moment.")
+                else:
+                    await interaction.response.send_message(
+                        "Network problem. Try again in a moment.", ephemeral=True
+                    )
+            except (aiohttp.ClientError, OSError, TimeoutError, discord.HTTPException):
+                pass
+
+    async def _radio(
+        self,
+        interaction: discord.Interaction,
+        query: str | None,
+        country: str | None,
+        genre: str | None,
+    ) -> None:
         member = interaction.user
         if not isinstance(member, discord.Member) or not member.voice or not member.voice.channel:
             await interaction.response.send_message("Join a voice channel first.", ephemeral=True)
@@ -354,6 +375,7 @@ class Music(commands.Cog):
             return
 
         await interaction.response.defer(thinking=True)
+        browser = self.bot.radio_browser
         criteria = {"name": query or "", "tag": genre or "", "country": country or ""}
         criteria = {k: v.strip() for k, v in criteria.items() if v and v.strip()}
         try:
@@ -382,7 +404,8 @@ class Music(commands.Cog):
 
         player = self._player(interaction)
         try:
-            reply = await interaction.followup.send("Tuning in...", wait=True)
+            tuning = "Tuning in (offline station cache)..." if browser.offline else "Tuning in..."
+            reply = await interaction.followup.send(tuning, wait=True)
         except discord.HTTPException as e:
             log.warning("Couldn't send the tuning message: %s", e)
             reply = None
