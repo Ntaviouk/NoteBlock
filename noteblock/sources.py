@@ -814,24 +814,61 @@ class SpotifyResolver:
         limit = ARTIST_TOP_TRACKS if kind == "artist" else MAX_PLAYLIST_TRACKS
         if kind == "artist":
             artist, items = await self._resolve_artist(sid, session)
-        elif self.sp is not None:
-            try:
-                items = await asyncio.to_thread(self._fetch_api, kind, sid)
-            except Exception as e:  # spotipy raises several exception types
-                log.warning("Spotify API error: %s", e)
-                raise SourceError("Spotify returned no data (private playlist?).") from e
-        elif kind == "track":
-            items = [await self._scrape_track(url, sid, session)]
         else:
-            raise SourceError(
-                "Spotify albums and playlists need SPOTIFY_CLIENT_ID and "
-                "SPOTIFY_CLIENT_SECRET in the bot's settings."
-            )
+            items = await self._resolve_items(kind, sid, url, session)
 
         tracks = [self._make_track(*item) for item in items[:limit]]
         if not tracks:
             raise SourceError("This Spotify link has no tracks.")
         return TrackList(tracks, artist=artist)
+
+    async def _resolve_items(self, kind: str, sid: str, url: str, session: aiohttp.ClientSession):
+        """Track tuples of a track, album or playlist: the API first, then the public pages.
+
+        The API refuses private, editorial and algorithmic playlists (404) and may return nothing;
+        the embed page still lists those. Without API credentials only the pages are used.
+        """
+        api_failed = False
+        if self.sp is not None:
+            try:
+                items = await asyncio.to_thread(self._fetch_api, kind, sid)
+            except Exception as e:  # spotipy raises several exception types
+                log.warning("Spotify API error for %s %s: %s", kind, sid, e)
+                api_failed = True
+            else:
+                if items:
+                    return items
+                log.info(
+                    "Spotify API returned no tracks for %s %s, trying the embed page", kind, sid
+                )
+
+        if kind == "track":
+            try:
+                return [await self._scrape_track(url, sid, session)]
+            except SourceError:
+                if self.sp is None:
+                    raise
+        else:
+            found = await self._scrape_list(kind, sid, session)
+            if found and found[1]:
+                items = found[1]
+                log.info(
+                    "Spotify %s %s read from its embed page: %d tracks (the page may list at most "
+                    "about 100)",
+                    kind,
+                    sid,
+                    len(items),
+                )
+                return items
+
+        if self.sp is None and kind != "track":
+            raise SourceError(
+                f"Couldn't read this Spotify {kind}. It may be private or unavailable. "
+                "Set SPOTIFY_CLIENT_ID and SPOTIFY_CLIENT_SECRET to give the bot more to try."
+            )
+        if api_failed:
+            raise SourceError(f"Couldn't read this Spotify {kind}: it is private or unavailable.")
+        raise SourceError("This Spotify link has no tracks.")
 
     async def _resolve_artist(self, sid: str, session: aiohttp.ClientSession):
         """(name, top tracks): embed page first (the real top tracks), then the API."""
@@ -886,6 +923,13 @@ class SpotifyResolver:
             (t.get("external_urls") or {}).get("spotify"),
         )
 
+    @staticmethod
+    def _playlist_entry(entry: dict | None) -> dict | None:
+        """The track object of a playlist entry: ``item`` (current API), else ``track`` (older)."""
+        if not isinstance(entry, dict):
+            return None
+        return entry.get("item") or entry.get("track")
+
     def _fetch_api(self, kind: str, sid: str) -> list[tuple[str, str, int | None, str | None]]:
         sp = self.sp
         raw: list[dict] = []
@@ -899,10 +943,10 @@ class SpotifyResolver:
                 raw.extend(page["items"])
         else:
             page = sp.playlist_items(sid, limit=100, additional_types=("track",))
-            raw.extend(i.get("track") for i in page["items"])
+            raw.extend(self._playlist_entry(i) for i in page["items"])
             while page.get("next") and len(raw) < MAX_PLAYLIST_TRACKS:
                 page = sp.next(page)
-                raw.extend(i.get("track") for i in page["items"])
+                raw.extend(self._playlist_entry(i) for i in page["items"])
 
         return [item for t in raw if (item := self._api_item(t))]
 
@@ -1027,8 +1071,8 @@ class SpotifyResolver:
         return artist, name, duration, url
 
     @staticmethod
-    def _parse_artist_embed(page: str):
-        """(artist name, top tracks) from an artist embed page, whose ``trackList`` has them."""
+    def _parse_list_embed(page: str):
+        """(name, tracks) from an artist/playlist/album embed page, whose ``trackList`` has them."""
         entity = SpotifyResolver._embed_entity(page)
         listed = entity.get("trackList") if entity else None
         name = str(entity.get("name") or entity.get("title") or "").strip() if entity else ""
@@ -1057,8 +1101,16 @@ class SpotifyResolver:
         page = await SpotifyResolver._fetch_page(
             session, f"https://open.spotify.com/embed/artist/{sid}", USER_AGENT
         )
-        found = SpotifyResolver._parse_artist_embed(page) if page else None
+        found = SpotifyResolver._parse_list_embed(page) if page else None
         return found if found and found[1] else None
+
+    @staticmethod
+    async def _scrape_list(kind: str, sid: str, session: aiohttp.ClientSession):
+        """(name, tracks) of a playlist or album from its embed page, None if unreadable."""
+        page = await SpotifyResolver._fetch_page(
+            session, f"https://open.spotify.com/embed/{kind}/{sid}", USER_AGENT
+        )
+        return SpotifyResolver._parse_list_embed(page) if page else None
 
 
 # --------------------------------------------------------------------------- entry point

@@ -473,7 +473,7 @@ noteblock.sources: PO token provider reachable at http://127.0.0.1:4416 (bgutil 
 Memory: the server stays resident next to the bot, yt-dlp and FFmpeg processes, using roughly 130-200 MB (Node.js, jsdom and a native canvas library). That fits the 512 MB of an Eco dyno for a few servers at once, but watch `heroku logs` for `R14` (memory quota exceeded) errors and move to a bigger dyno if they appear.
 
 **Spotify: error on a playlist.**
-The bot replies "Spotify returned no data (private playlist?)." Private playlists and Spotify-generated or editorial playlists (Daily Mix, Discover Weekly and similar) are not available through the public API. Make the playlist public or copy it into your own. For albums and playlists, also check that both `SPOTIFY_CLIENT_ID` and `SPOTIFY_CLIENT_SECRET` are set.
+The bot replies "Couldn't read this Spotify playlist: it is private or unavailable." Private playlists are not readable at all. Spotify-generated or editorial playlists are refused by the API for development-mode apps, so the bot reads their public embed page instead (at most about 100 tracks). Make the playlist public or copy it into your own. For albums and playlists, also check that both `SPOTIFY_CLIENT_ID` and `SPOTIFY_CLIENT_SECRET` are set.
 
 **Slash commands do not appear.**
 
