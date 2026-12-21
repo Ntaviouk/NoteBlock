@@ -206,10 +206,10 @@ def _tag(state: PanelState) -> str:
 
 
 def _stamp(state: PanelState) -> str:
-    """A Discord timestamp that every client keeps counting by itself; "" when not applicable."""
+    """The track's end time as a Discord timestamp (each client shows it in its own time zone)."""
     if state.kind == "radio":
-        return f"on air since <t:{state.started_at}:R>" if state.started_at else ""
-    return f"ends <t:{state.ends_at}:R>" if state.ends_at else ""
+        return ""  # the LIVE clock already shows how long the station has been on
+    return f"<t:{state.ends_at}:t>" if state.ends_at else ""
 
 
 def _join(parts: list[str], sep: str) -> str:
@@ -233,12 +233,15 @@ def _compact_progress(state: PanelState) -> str:
         parts = [clock(state.position), f"[{bar}]", clock(state.duration)]
     else:
         parts = ["LIVE", clock(state.position)]
-    return "`" + _join([*parts, _tag(state)], "  ") + "`"
+    line = "`" + _join([*parts, _tag(state)], "  ") + "`"
+    if stamp := _stamp(state):
+        line += "  " + stamp  # outside the code span, where timestamps are rendered
+    return line
 
 
 def _small_line(state: PanelState) -> str:
     """``next: ...  |  queue 3  |  bass+5`` as Discord small text; empty when nothing to say."""
-    parts = [_stamp(state)]
+    parts = []
     if state.kind == "radio":
         parts.append(md(state.tags, 50) if state.tags else "")
     else:
@@ -376,8 +379,6 @@ def render_card(state: PanelState) -> Rendered:
     if state.subtitle:
         lines.append(md(state.subtitle, 80))
     lines.append(_compact_progress(state))
-    if stamp := _stamp(state):
-        lines.append(stamp)
     embed = discord.Embed(
         color=PANEL_COLOR,
         title=clean(state.title)[:256] or None,

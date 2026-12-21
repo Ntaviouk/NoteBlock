@@ -96,18 +96,18 @@ class EndsTests(unittest.TestCase):
         for style in ("compact", "minimal", "retro", "card"):
             r = render(style, state)
             text = (r.content or "") + (r.embed.to_dict().get("description", "") if r.embed else "")
-            self.assertIn("ends <t:123:R>", text, style)
+            self.assertIn("<t:123:t>", text, style)
         state.ends_at = None
         for style in ("compact", "minimal", "retro", "card"):
             r = render(style, state)
             self.assertNotIn("<t:", (r.content or "") + str(r.embed.to_dict() if r.embed else ""))
 
-    def test_radio_stamp(self) -> None:
+    def test_radio_has_no_stamp(self) -> None:
         state = PanelState(title="FM", kind="radio", started_at=50)
         for style in ("compact", "minimal", "retro", "card"):
             r = render(style, state)
             text = (r.content or "") + str(r.embed.to_dict() if r.embed else "")
-            self.assertIn("on air since <t:50:R>", text, style)
+            self.assertNotIn("<t:50", text, style)
 
 
 class RefreshTests(unittest.IsolatedAsyncioTestCase):
