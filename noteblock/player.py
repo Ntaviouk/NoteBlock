@@ -14,7 +14,7 @@ import sys
 import tempfile
 import threading
 import time
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NamedTuple
 
 import discord
 
@@ -280,6 +280,15 @@ class TrackQueue(asyncio.Queue[Track]):
         self._queue.appendleft(track)
         self._unfinished_tasks += 1
         self._wakeup_next(self._getters)
+
+
+class PreviousResult(NamedTuple):
+    """Outcome of :meth:`GuildPlayer.previous`: ``none`` (nothing playing), ``back`` (the earlier
+    track plays), ``restarted`` (the current track played a while, so it started over),
+    ``no_previous`` (nothing earlier: the current track started over) or ``failed``."""
+
+    status: str
+    track: Track | None
 
 
 class GuildPlayer:
@@ -551,6 +560,11 @@ class GuildPlayer:
         self.panel = panel
 
     def _spawn_finish(self, panel: Panel, status: str) -> None:
+        store = getattr(self.bot, "panel_store", None)
+        message = panel.message
+        if store is not None and message is not None:
+            store.clear(self.guild.id, "panel", message.id)
+            store.set(self.guild.id, "record", message.channel.id, message.id, panel.kind)
         task = asyncio.create_task(panel.finish(status), name=f"panel-final-{self.guild.id}")
         self._panel_tasks.add(task)
         task.add_done_callback(self._panel_tasks.discard)
@@ -566,6 +580,9 @@ class GuildPlayer:
         message = panel.message
         if message is None:
             return
+        store = getattr(getattr(self, "bot", None), "panel_store", None)
+        if store is not None:
+            store.clear(self.guild.id, "record", message.id)
         deleter = asyncio.create_task(self._delete_after(task, message))
         self._panel_tasks.add(deleter)
         deleter.add_done_callback(self._panel_tasks.discard)
@@ -632,6 +649,9 @@ class GuildPlayer:
     def forget_panel(self, panel: Panel) -> None:
         if self.panel is panel:
             self.panel = None
+            store = getattr(self.bot, "panel_store", None)
+            if store is not None and panel.message is not None:
+                store.clear(self.guild.id, "panel", panel.message.id)
 
     async def _refresh_panel(self, *, force: bool = True) -> None:
         """Redraw the panel now (pause, resume, seek, previous)."""
@@ -890,23 +910,25 @@ class GuildPlayer:
             if not self._filter_dirty:
                 return
 
-    async def previous(self) -> Track | None:
+    async def previous(self) -> PreviousResult:
         """Go back: restart the current track if it has played a while, else the one before it.
 
-        Returns the track that is playing (or about to play) afterwards, None if nothing played.
+        With nothing earlier to go back to the current track restarts from 0 (``no_previous``).
         """
         track, vc = self.current, self.guild.voice_client
         if track is None or not isinstance(vc, discord.VoiceClient):
-            return None
+            return PreviousResult("none", None)
         if self.position > PREVIOUS_RESTART_AFTER or not self.history:
-            await self.restart_current(0.0)
-            return track
+            status = "restarted" if self.position > PREVIOUS_RESTART_AFTER else "no_previous"
+            if not await self.restart_current(0.0):
+                return PreviousResult("failed", track)
+            return PreviousResult(status, track)
         earlier = self.history.pop()
         self.queue.put_front(track)  # it plays again after the earlier one
         self.queue.put_front(earlier)
         self._keep_history = False  # `track` is not "played" yet: it goes back to the queue
         vc.stop()
-        return earlier
+        return PreviousResult("back", earlier)
 
     # ------------------------------------------------------------------ radio
 

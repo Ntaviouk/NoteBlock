@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 import random
@@ -27,6 +28,7 @@ from .filters import (
 )
 from .interactions import SafeTree
 from .panel import PlayerControls
+from .panel_store import PanelStore, cleanup_stored
 from .player import EMBED_COLOR, GuildPlayer, fmt_duration, loading_text, track_link
 from .radio import LIST_SIZE, RadioBrowser, RadioError
 from .radio_ui import RadioControls
@@ -52,6 +54,8 @@ class NoteBlock(commands.Bot):
         )
         self.players: dict[int, GuildPlayer] = {}
         self.settings = SettingsStore()  # per-server settings (/settings)
+        self.panel_store = PanelStore()  # posted panel messages, cleaned up after a restart
+        self._panels_cleaned = False
         self.voice_failures: list[float] = []  # monotonic times of failed voice connects
         self.http_session: aiohttp.ClientSession | None = None
         self.radio_browser = RadioBrowser(None)  # gets the shared session in setup_hook
@@ -92,6 +96,13 @@ class NoteBlock(commands.Bot):
 
     async def on_ready(self) -> None:
         log.info("Logged in as %s (%s) on %d servers", self.user, self.user.id, len(self.guilds))
+        if not self._panels_cleaned:  # panels of the previous process: their buttons are dead
+            self._panels_cleaned = True
+            try:
+                count = await cleanup_stored(self)
+                log.info("Cleaned up %d panel messages of the previous run", count)
+            except Exception:
+                log.exception("Cleaning up the old panels failed")
 
     async def on_message(self, message: discord.Message) -> None:
         # Only counts messages for the sticky panel; no message content is needed for that.
@@ -117,6 +128,10 @@ class NoteBlock(commands.Bot):
     async def close(self) -> None:
         for player in list(self.players.values()):
             await player.destroy()
+        try:  # the finished panels of this run: same rule as at startup
+            await asyncio.wait_for(cleanup_stored(self), timeout=8)
+        except Exception as e:
+            log.info("Couldn't clean up the panels on shutdown: %r", e)
         if self.http_session:
             await self.http_session.close()
         await super().close()
@@ -287,11 +302,19 @@ class Music(commands.Cog):
                 name = discord.utils.escape_markdown(station.name)
                 await interaction.followup.send(f"Back to: {name}", suppress_embeds=True)
             return
-        track = await player.previous()
-        if track is None:
+        result = await player.previous()
+        if result.status == "none":
             await interaction.followup.send("Nothing is playing right now.", ephemeral=True)
-            return
-        await interaction.followup.send(f"Back to: {track_link(track)}", suppress_embeds=True)
+        elif result.status == "failed":
+            await interaction.followup.send("Couldn't restart the track.", ephemeral=True)
+        elif result.status == "no_previous":
+            await interaction.followup.send(
+                "No previous track; restarted the current one.", ephemeral=True
+            )
+        else:
+            await interaction.followup.send(
+                f"Back to: {track_link(result.track)}", suppress_embeds=True
+            )
 
     @app_commands.command(name="queue", description="Show the track queue")
     @app_commands.guild_only()

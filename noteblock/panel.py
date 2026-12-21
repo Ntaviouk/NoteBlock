@@ -52,6 +52,15 @@ LABELS = {
 }
 
 
+# what to tell the user privately after "previous" (see GuildPlayer.previous); BACK and
+# RESTARTED need no note: the panel itself shows the result
+PREVIOUS_NOTES = {
+    "none": "Nothing is playing.",
+    "no_previous": "No previous track; restarted the current one.",
+    "failed": "Couldn't restart the track.",
+}
+
+
 def button_labels(labels: str, kind: str, *, paused: bool) -> tuple[str, str, str, str]:
     """(previous, pause/resume, next, stop) button labels."""
     prev, pause, resume, nxt, stop = LABELS.get((labels, kind), LABELS[("text", kind)])
@@ -191,6 +200,10 @@ class Panel:
         partial = getattr(channel, "get_partial_message", None)
         self.message = partial(message.id) if partial else message
         self.below = 0
+        store = getattr(getattr(self.player, "bot", None), "panel_store", None)
+        channel_id = getattr(channel, "id", None)
+        if store is not None and channel_id is not None:
+            store.set(self.player.guild.id, "panel", channel_id, message.id, self.kind)
 
     def attach(self, message: discord.Message | discord.WebhookMessage) -> None:
         """Adopt the posted message and start the updater."""
@@ -303,6 +316,16 @@ async def _strip(interaction: discord.Interaction, text: str) -> None:
         log.info("Can't strip the buttons: %s", e)
 
 
+async def _reply(interaction: discord.Interaction, text: str) -> None:
+    """A private answer to a click that was already acknowledged (``defer``)."""
+    try:
+        await interaction.followup.send(text, ephemeral=True)
+    except discord.HTTPException as e:
+        if is_expired(e):
+            raise  # the view's on_error logs it as an expired interaction
+        log.info("Can't answer the click: %s", e)
+
+
 async def _guard(
     interaction: discord.Interaction, *, radio: bool = False, defer: bool = True
 ) -> GuildPlayer | None:
@@ -354,7 +377,9 @@ class PlayerControls(SafeErrors, discord.ui.View):
     @discord.ui.button(label="|<<", custom_id="nb:prev", style=discord.ButtonStyle.secondary)
     async def previous(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         if player := await _guard(interaction):
-            await player.previous()
+            result = await player.previous()
+            if text := PREVIOUS_NOTES.get(result.status):
+                await _reply(interaction, text)
 
     @discord.ui.button(label="||", custom_id="nb:pause", style=discord.ButtonStyle.secondary)
     async def pause(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
