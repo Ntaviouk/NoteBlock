@@ -239,7 +239,7 @@ def render_compact(state: PanelState) -> Rendered:
     if state.kind == "radio":
         embed.set_footer(text=RADIO_FOOTER)
     elif state.requester_name:
-        embed.set_footer(text=f"requested by {clean(state.requester_name)[:100]}")
+        embed.set_footer(text=f"requested by: {clean(state.requester_name)[:100]}")
     return Rendered(embed=embed)
 
 

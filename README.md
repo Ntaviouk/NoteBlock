@@ -77,7 +77,7 @@ When a track starts, the bot posts one panel message: title (a link), artist, a 
 
 A server picks one of four looks with [`/settings`](#settings); `compact` is the default.
 
-`compact` is a small embed with a thumbnail and a "requested by" footer:
+`compact` is a small embed with a thumbnail and a "requested by:" footer:
 
 ```text
 Never Gonna Give You Up           (linked title)
