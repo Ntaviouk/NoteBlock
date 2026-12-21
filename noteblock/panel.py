@@ -38,7 +38,7 @@ if TYPE_CHECKING:
 
 log = logging.getLogger(__name__)
 
-PANEL_INTERVAL = 5.0  # seconds between progress edits of the live panel
+PANEL_INTERVAL = 1.0  # seconds between progress edits of the live panel
 MARKER_DRIFT = 2  # seconds a countdown timestamp may drift before the panel adopts a new one
 DEFAULT_BACKOFF = 10.0  # seconds of no edits after a rate-limit answer without retry_after
 NO_MENTIONS = discord.AllowedMentions.none()  # a title can't ping anybody

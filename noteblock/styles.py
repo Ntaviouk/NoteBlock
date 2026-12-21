@@ -205,13 +205,6 @@ def _tag(state: PanelState) -> str:
     return "" if state.status == "PLAYING" else state.status
 
 
-def _stamp(state: PanelState) -> str:
-    """The track's end time as a Discord timestamp (each client shows it in its own time zone)."""
-    if state.kind == "radio":
-        return ""  # the LIVE clock already shows how long the station has been on
-    return f"<t:{state.ends_at}:t>" if state.ends_at else ""
-
-
 def _join(parts: list[str], sep: str) -> str:
     return sep.join(p for p in parts if p)
 
@@ -233,10 +226,7 @@ def _compact_progress(state: PanelState) -> str:
         parts = [clock(state.position), f"[{bar}]", clock(state.duration)]
     else:
         parts = ["LIVE", clock(state.position)]
-    line = "`" + _join([*parts, _tag(state)], "  ") + "`"
-    if stamp := _stamp(state):
-        line += "  " + stamp  # outside the code span, where timestamps are rendered
-    return line
+    return "`" + _join([*parts, _tag(state)], "  ") + "`"
 
 
 def _small_line(state: PanelState) -> str:
@@ -301,8 +291,6 @@ def render_minimal(state: PanelState) -> Rendered:
         parts.append(clean(state.filter_text))
     parts.append(_tag(state))
     line = f"`{_join(parts, '   ')}`"
-    if stamp := _stamp(state):
-        line += " " + stamp
     return Rendered(content=f"> {head}\n{line}")
 
 
@@ -360,8 +348,6 @@ def render_retro(state: PanelState) -> Rendered:
         lines.append(_field("FILTER", state.filter_text))
     lines.append(rule)
     text = "```text\n" + "\n".join(lines) + "\n```"
-    if stamp := _stamp(state):
-        text += "\n" + stamp  # outside the code block, where timestamps are rendered
     return Rendered(content=text)
 
 

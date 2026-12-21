@@ -89,14 +89,14 @@ class EndsTests(unittest.TestCase):
         with mock.patch.object(panel_mod.time, "time", return_value=NOW + 30):
             self.assertEqual(panel.state().ends_at, int(NOW) + 230)
 
-    def test_rendered_in_every_style(self) -> None:
+    def test_never_rendered(self) -> None:
         _, panel = make()
         state = panel.state()
         state.ends_at = 123
         for style in ("compact", "minimal", "retro", "card"):
             r = render(style, state)
             text = (r.content or "") + (r.embed.to_dict().get("description", "") if r.embed else "")
-            self.assertIn("<t:123:t>", text, style)
+            self.assertNotIn("<t:", text, style)
         state.ends_at = None
         for style in ("compact", "minimal", "retro", "card"):
             r = render(style, state)
