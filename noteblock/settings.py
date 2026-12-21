@@ -24,7 +24,7 @@ FILE_NAME = "settings.json"
 class GuildSettings:
     style: str = "compact"  # how the Now playing panel looks, see styles.py
     labels: str = "text"  # "text": "|| Pause", "symbols": "||"
-    quiet: bool = True  # no separate "Queued"/"Loading" messages; /play answers privately
+    quiet: bool = False  # on: no separate "Queued"/"Loading" messages; /play answers privately
     sticky: bool = True  # keep the panel at the bottom of its channel
 
     @classmethod
