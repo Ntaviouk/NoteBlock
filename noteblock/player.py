@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import collections
+import functools
 import json
 import logging
 import os
@@ -18,7 +19,7 @@ from typing import TYPE_CHECKING, NamedTuple
 
 import discord
 
-from .cache import TrackCache, stop_process
+from .cache import TrackCache, stop_process, tail_of
 from .filters import NO_FILTERS, FilterSet, audio_options
 from .panel import NO_MENTIONS, Panel
 from .settings import DEFAULTS, GuildSettings
@@ -29,6 +30,13 @@ from .sources import (
     private_cookie_copy,
     youtube_blocked_until,
     ytdlp_cli_args,
+)
+from .streaming import (
+    HttpStream,
+    direct_kind,
+    ffmpeg_header_options,
+    request_headers,
+    start_delay,
 )
 
 if TYPE_CHECKING:
@@ -52,6 +60,8 @@ PREVIOUS_RESTART_AFTER = 5  # seconds into a track after which "previous" restar
 FILTER_DEBOUNCE = 0.5  # seconds of quiet after the last /filter change before it is applied
 STICKY_AFTER = 5  # the panel moves to the bottom once this many messages are below it
 STICKY_COOLDOWN = 15.0  # seconds between two such moves of one server's panel
+LOOKAHEAD = 3  # queued tracks whose lookup is started in the background
+LOOKAHEAD_CONCURRENCY = 2  # lookups of those that run at the same time
 
 
 class BufferedOpusAudio(discord.FFmpegOpusAudio):
@@ -172,10 +182,106 @@ class FileAudio(BufferedOpusAudio):
         )
 
 
-class YTDLPAudio(BufferedOpusAudio):
-    """Opus audio that yt-dlp downloads and pipes into FFmpeg.
+class HttpAudio(BufferedOpusAudio):
+    """Opus audio from a stream URL that this process downloads (see ``streaming.py``).
 
-    YouTube rejects stream URLs fetched by anything but yt-dlp, so yt-dlp does the downloading.
+    The extraction already produced the URL and headers, so no yt-dlp process is needed. The
+    fetching starts (and waits for YouTube's ``available_at``) while FFmpeg is still starting.
+    """
+
+    def __init__(
+        self,
+        stream: HttpStream,
+        *,
+        wait: float = 0.0,
+        copy: bool,
+        bitrate: int,
+        start: float = 0.0,
+        filters: FilterSet = NO_FILTERS,
+    ) -> None:
+        self._init_buffer(start, filters)
+        self.http = stream
+        self.wait = wait  # seconds the site asked us to wait before downloading
+        self.prebuffer_timeout = PREBUFFER_TIMEOUT + wait
+        stream.start()
+        try:
+            super().__init__(
+                stream,
+                pipe=True,
+                codec="copy" if copy and not filters.active else None,  # else libopus
+                bitrate=bitrate,
+                before_options=_seek_options(start),
+                options=audio_options(filters),
+            )
+        except BaseException:
+            stream.close()
+            raise
+
+    def cleanup(self) -> None:
+        self.http.close()  # first: it wakes the thread that feeds FFmpeg
+        super().cleanup()
+
+
+class UrlAudio(BufferedOpusAudio):
+    """Opus audio that FFmpeg reads from a URL itself (HLS playlists: SoundCloud)."""
+
+    wait = 0.0
+
+    def __init__(
+        self,
+        url: str,
+        headers: dict[str, str],
+        *,
+        bitrate: int,
+        start: float = 0.0,
+        filters: FilterSet = NO_FILTERS,
+    ) -> None:
+        self._init_buffer(start, filters)
+        before = f"{_seek_options(start)} -reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5"
+        super().__init__(
+            url,
+            codec=None,
+            bitrate=bitrate,
+            before_options=f"{before} {ffmpeg_header_options(headers)}".strip(),
+            options=audio_options(filters),
+        )
+
+
+def direct_source(
+    track: Track, *, bitrate: int, start: float, filters: FilterSet
+) -> BufferedOpusAudio | None:
+    """A source that plays ``track`` without a yt-dlp process, None if its format needs one.
+
+    Blocking (starts FFmpeg): run it off the event loop.
+    """
+    info = track.info
+    kind = direct_kind(info)
+    if kind is None:
+        return None
+    headers = request_headers(info)
+    if kind == "hls":
+        return UrlAudio(info["url"], headers, bitrate=bitrate, start=start, filters=filters)
+    wait = start_delay(info)
+    size = info.get("filesize")
+    stream = HttpStream(
+        info["url"],
+        headers,
+        not_before=time.time() + wait if wait else 0.0,
+        size=size if isinstance(size, int) and size > 0 else None,
+    )
+    return HttpAudio(
+        stream,
+        wait=wait,
+        copy=track.acodec == "opus",
+        bitrate=bitrate,
+        start=start,
+        filters=filters,
+    )
+
+
+class YTDLPAudio(BufferedOpusAudio):
+    """Opus audio that yt-dlp downloads and pipes into FFmpeg (the fallback of ``HttpAudio``).
+
     ``cleanup()`` also reaps the yt-dlp process so skipping/stopping never leaves orphans.
 
     With ``info`` (the info dict yt-dlp already extracted) yt-dlp downloads straight from it
@@ -202,6 +308,7 @@ class YTDLPAudio(BufferedOpusAudio):
         # so give every process its own scratch directory and delete it on cleanup.
         self._workdir: str | None = tempfile.mkdtemp(prefix="noteblock-")
         self._ytdlp: subprocess.Popen | None = None
+        self.last_error = ""  # the end of yt-dlp's stderr, kept when it is stopped
         try:
             self._ytdlp = self._spawn(page_url, info, plain)
             super().__init__(
@@ -229,11 +336,12 @@ class YTDLPAudio(BufferedOpusAudio):
                 log.warning("Couldn't write the info file (%s); letting yt-dlp extract again", e)
         if target == [page_url]:
             cookies = private_cookie_copy(self._workdir)  # never the shared file (see its docs)
+        self._stderr_file = open(os.path.join(self._workdir, "stderr.txt"), "wb")  # noqa: SIM115
         return subprocess.Popen(
             [sys.executable, "-m", "yt_dlp", *ytdlp_cli_args(cookies, plain=plain), *target],
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,  # never PIPE it undrained: a full pipe would stall yt-dlp
+            stderr=self._stderr_file,  # a file: an undrained PIPE would stall yt-dlp
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             cwd=self._workdir,
         )
@@ -248,12 +356,40 @@ class YTDLPAudio(BufferedOpusAudio):
                 except OSError:
                     pass
         workdir, self._workdir = getattr(self, "_workdir", None), None
+        stderr_file = getattr(self, "_stderr_file", None)
+        if stderr_file is not None:
+            stderr_file.close()
         if workdir:
+            self.last_error = tail_of(os.path.join(workdir, "stderr.txt"))
             shutil.rmtree(workdir, ignore_errors=True)
 
     def cleanup(self) -> None:
         super().cleanup()
         self._stop_ytdlp()
+
+
+class StartTimings:
+    """Where the time of starting a track went, for one log line."""
+
+    STAGES = ("lookup", "stream", "first audio")
+
+    def __init__(self) -> None:
+        self.begin = self._last = time.monotonic()
+        self.parts = dict.fromkeys(self.STAGES, 0.0)
+        self.wait = 0.0  # seconds the site asked to wait; it passes while FFmpeg starts
+
+    def mark(self, stage: str) -> None:
+        """The time since the previous mark belongs to ``stage``."""
+        now = time.monotonic()
+        self.parts[stage] = self.parts.get(stage, 0.0) + now - self._last
+        self._last = now
+
+    def line(self, title: str, label: str, via: str) -> str:
+        parts = [f"{name} {seconds:.1f}s" for name, seconds in self.parts.items()]
+        if self.wait:
+            parts.append(f"site wait {self.wait:.1f}s")
+        total = time.monotonic() - self.begin
+        return f"{label} {title} ({via}): {', '.join(parts)}, total {total:.1f}s"
 
 
 def fmt_duration(seconds: int | None) -> str:
@@ -328,10 +464,11 @@ class GuildPlayer:
         self._sticky_at = float("-inf")  # when the panel was last moved to the bottom
         self._refresh_task: asyncio.Task | None = None
         self._blocked_notice = 0.0  # youtube_blocked_until() value the channel was told about
-        # Look-ahead: the queue's head is resolved in the background while a track plays, and
-        # its audio is downloaded into the cache (see _plan).
-        self._prefetch_track: Track | None = None
-        self._prefetch_task: asyncio.Task | None = None
+        # Look-ahead: the first LOOKAHEAD queued tracks are resolved in the background while a
+        # track plays, and the head's audio is downloaded into the cache (see _plan).
+        self._prefetch: dict[str, asyncio.Task] = {}  # Track.uid -> its lookup
+        self._prefetched: set[str] = set()  # tracks already tried (one attempt each)
+        self._lookup_gate = asyncio.Semaphore(LOOKAHEAD_CONCURRENCY)
         self.task = asyncio.create_task(self._loop(), name=f"player-{guild.id}")
 
     @property
@@ -427,13 +564,19 @@ class GuildPlayer:
         want = [t for t in (head, self.current) if t is not None]
         self.cache.sync([t for t in (previous, self.current, head) if t is not None], want)
         self._arm(head)
-        if head is not None and self._prefetch_track is not head:
-            # One attempt per track; playback retries on failure.
-            if self._prefetch_task is not None:
-                self._prefetch_task.cancel()  # only stops waiting: the lookup itself carries on
-            self._prefetch_track = head
-            if not head.fresh:
-                self._prefetch_task = asyncio.create_task(self._prefetch(head))
+        window = self.upcoming[:LOOKAHEAD]
+        ids = {t.uid for t in window}
+        for uid in [u for u in self._prefetch if u not in ids]:
+            self._prefetch.pop(uid).cancel()  # only stops waiting: the lookup itself carries on
+        self._prefetched &= ids
+        for track in window:  # one attempt per track; playback retries on failure
+            if track.uid in self._prefetched:
+                continue
+            self._prefetched.add(track.uid)
+            if not track.fresh:
+                task = asyncio.create_task(self._prefetch(track), name=f"lookup-{track.uid}")
+                self._prefetch[track.uid] = task
+                task.add_done_callback(functools.partial(self._prefetch_done, track.uid))
 
     def _arm(self, head: Track | None) -> None:
         """Open the queue's head from its cached file ahead of its turn (once the file exists)."""
@@ -487,18 +630,24 @@ class GuildPlayer:
         self._armed = None
         return armed[1]
 
+    def _prefetch_done(self, uid: str, task: asyncio.Task) -> None:
+        if self._prefetch.get(uid) is task:
+            del self._prefetch[uid]
+
     async def _prefetch(self, track: Track) -> None:
         try:
-            await track.resolve()
+            async with self._lookup_gate:
+                await track.resolve()
         except Exception as e:  # playback retries it when the track's turn comes
             log.debug("Prefetch of %s failed: %s", track.query, e)
 
     async def _stop_background(self) -> None:
-        task = self._prefetch_task
+        tasks = list(self._prefetch.values())
+        self._prefetch.clear()
         self._drop_armed()
-        if task is not None:
+        for task in tasks:
             task.cancel()
-            await asyncio.gather(task, return_exceptions=True)
+        await asyncio.gather(*tasks, return_exceptions=True)
         await self.cache.close()
 
     async def _set_status(self, track: Track, content: str) -> None:
@@ -664,40 +813,105 @@ class GuildPlayer:
     ) -> BufferedOpusAudio | None:
         """A pre-buffered source for ``track`` from second ``start``; None if no audio arrived.
 
-        Uses the cached file when there is one (near-instant), else streams through yt-dlp.
+        Uses the cached file when there is one (near-instant), else streams it. Logs where the
+        time went (lookup, opening the stream, first audio).
         """
+        timings = StartTimings()
+        label = "seek" if start else "start"
         source = await self._take_armed(track) if not start else None
         if source is not None and source.filters != self.filters:  # filters changed meanwhile
             await asyncio.to_thread(source.cleanup)
             source = None
+        via = "file"
         if source is None:
             source = await self._file_source(track, vc, start)
+        timings.mark("stream")
         if source is not None:
             if await self._buffered(source):
+                timings.mark("first audio")
+                log.info(timings.line(track.title, label, via))
                 return source
             log.warning("Cached audio of %r is unusable; streaming it instead", track.title)
             self.cache.discard(track)
+            timings.mark("file failed")
         await track.resolve()
-        source = await self._stream(track, vc, start)
+        timings.mark("lookup")
+        source = await self._stream(track, vc, start, timings)
         if source is None and not track.plain:
             log.warning("No audio from %r; retrying with yt-dlp's default clients", track.title)
             await track.retry_plain()
-            source = await self._stream(track, vc, start)
+            timings.mark("retry lookup")
+            source = await self._stream(track, vc, start, timings)
+        if source is not None:
+            via = "direct" if isinstance(source, HttpAudio | UrlAudio) else "yt-dlp"
+            log.info(timings.line(track.title, label, via))
         return source
 
     async def _stream(
-        self, track: Track, vc: discord.VoiceClient, start: float
-    ) -> YTDLPAudio | None:
-        source = YTDLPAudio(
+        self,
+        track: Track,
+        vc: discord.VoiceClient,
+        start: float,
+        timings: StartTimings | None = None,
+    ) -> BufferedOpusAudio | None:
+        """Stream ``track``: straight from its URL when its format allows, else (or if that fails
+        for any reason) through a yt-dlp process."""
+        bitrate = self._bitrate(vc)
+        for attempt in (1, 2):  # the second one only after a refused URL was looked up again
+            if not direct_kind(track.info):
+                break
+            problem: object = "no audio"
+            refused = False
+            try:
+                source = await asyncio.to_thread(
+                    direct_source, track, bitrate=bitrate, start=start, filters=self.filters
+                )
+                if timings is not None:
+                    timings.mark("stream")
+                    timings.wait = max(timings.wait, getattr(source, "wait", 0.0))
+                if await self._buffered(source):
+                    if timings is not None:
+                        timings.mark("first audio")
+                    return source
+                error = getattr(getattr(source, "http", None), "error", None)
+                problem = error or problem
+                refused = getattr(error, "status", None) in (401, 403, 404, 410)
+            except Exception as e:
+                problem = e
+            log.warning("Direct stream of %r failed (%s)", track.title, problem)
+            if timings is not None:
+                timings.mark("direct failed")
+            if refused and attempt == 2:
+                return None  # refused again: yt-dlp would be refused too (the caller looks again)
+            if not refused:
+                break
+            track.invalidate()  # a refused URL: look the track up again, don't reuse it
+            try:
+                await track.resolve()
+            except Exception as e:
+                log.warning("Looking %r up again failed: %s", track.title, e)
+                break
+            if timings is not None:
+                timings.mark("lookup")
+        log.info("Using yt-dlp for %r", track.title)
+        source = await asyncio.to_thread(
+            YTDLPAudio,
             track.source_url or track.query,
             info=track.info,
             plain=track.plain,
             copy=track.acodec == "opus",
-            bitrate=self._bitrate(vc),
+            bitrate=bitrate,
             start=start,
             filters=self.filters,
         )
-        return source if await self._buffered(source) else None
+        if timings is not None:
+            timings.mark("stream")
+        if not await self._buffered(source):
+            log.warning("yt-dlp gave no audio for %r: %s", track.title, source.last_error or "?")
+            return None
+        if timings is not None:
+            timings.mark("first audio")
+        return source
 
     @staticmethod
     def _bitrate(vc: discord.VoiceClient) -> int:
@@ -731,6 +945,21 @@ class GuildPlayer:
             source.cleanup()
         return ready
 
+    async def _open_loading(
+        self, track: Track, vc: discord.VoiceClient
+    ) -> BufferedOpusAudio | None:
+        """:meth:`_open`, with the "Loading…" message being posted at the same time."""
+        loading = None
+        if self.cache.path(track) is None:  # a cached track starts without "Loading…"
+            loading = asyncio.create_task(self._show_loading(track), name="loading")
+        try:
+            return await self._open(track, vc)
+        finally:
+            if loading is not None:  # the panel replaces that message: it has to exist by then
+                for result in await asyncio.gather(loading, return_exceptions=True):
+                    if isinstance(result, Exception):
+                        log.warning("Couldn't show the loading message: %r", result)
+
     async def _loop(self) -> None:
         while not self._closed:
             self._next.clear()
@@ -754,9 +983,7 @@ class GuildPlayer:
                 return
 
             try:
-                if self.cache.path(track) is None:  # a cached track starts without "Loading…"
-                    await self._show_loading(track)
-                source = await self._open(track, vc)
+                source = await self._open_loading(track, vc)
             except YouTubeBlockedError as e:
                 # A direct YouTube link while YouTube is on hold. Tell the channel once per
                 # block window; the other queued YouTube tracks are skipped silently.

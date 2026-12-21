@@ -10,9 +10,11 @@ in a row fail although the permissions are fine the gateway connection itself is
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
-from typing import TYPE_CHECKING
+from collections.abc import Awaitable
+from typing import TYPE_CHECKING, TypeVar
 
 import discord
 
@@ -20,6 +22,9 @@ if TYPE_CHECKING:
     from .bot import NoteBlock
 
 log = logging.getLogger("noteblock")
+
+T = TypeVar("T")
+_leaving: set[asyncio.Task] = set()  # keeps the clean-up tasks of join_while alive
 
 CONNECT_TIMEOUT = 12.0  # seconds per attempt (discord.py's default is 30)
 GATEWAY_RESET_WINDOW = 120.0  # two failed requests within this time recycle the gateway
@@ -106,3 +111,71 @@ async def ensure_voice(
         bot.voice_failures.clear()
         await _recycle_gateway(bot)
     return NETWORK_MESSAGE
+
+
+async def _leave_if_unused(bot: NoteBlock, guild: discord.Guild) -> None:
+    """Disconnect the voice client a failed /play connected for nothing."""
+    player = bot.players.get(guild.id)
+    if player is not None:
+        if player.busy or not player.queue.empty():
+            return  # another request is using it
+        await player.destroy()
+        return
+    vc = guild.voice_client
+    if vc is not None:
+        try:
+            await vc.disconnect(force=True)
+        except Exception:
+            log.debug("Leaving the voice channel failed", exc_info=True)
+
+
+async def join_while(
+    bot: NoteBlock, guild: discord.Guild, channel: discord.abc.Connectable, work: Awaitable[T]
+) -> tuple[T | None, str | None]:
+    """Connect to ``channel`` while ``work`` (the track lookup) runs; both take seconds.
+
+    Returns ``(result, None)``, or ``(None, message)`` if the connection failed (the work is then
+    abandoned). If ``work`` raises, its exception propagates at once and a voice client that this
+    call connected is dropped again once the connection attempt is over.
+    """
+    fresh = guild.voice_client is None
+    voice = asyncio.ensure_future(ensure_voice(bot, guild, channel))
+    job = asyncio.ensure_future(work)
+    handed_over = False  # the connection attempt finishes (and is cleaned up) on its own
+    try:
+        await asyncio.wait({voice, job}, return_when=asyncio.FIRST_COMPLETED)
+        if voice.done() and (error := voice.result()):
+            return None, error
+        if job.done() and job.exception() is not None:
+            handed_over = True
+            _drop_when_done(bot, guild, voice, fresh)
+            return job.result(), None  # raises
+        try:
+            result = await job
+        except Exception:
+            handed_over = True
+            _drop_when_done(bot, guild, voice, fresh)
+            raise
+        error = await voice
+        return (None, error) if error else (result, None)
+    finally:
+        for task in (voice, job):
+            if not task.done() and (task is job or not handed_over):
+                task.cancel()
+        await asyncio.gather(job, return_exceptions=True)
+
+
+def _drop_when_done(
+    bot: NoteBlock, guild: discord.Guild, voice: asyncio.Future, fresh: bool
+) -> None:
+    """After the voice attempt ends, leave the channel it joined if nobody asked for it."""
+    if not fresh:
+        return
+
+    async def finish() -> None:
+        await asyncio.gather(voice, return_exceptions=True)
+        await _leave_if_unused(bot, guild)
+
+    task = asyncio.ensure_future(finish())
+    _leaving.add(task)
+    task.add_done_callback(_leaving.discard)

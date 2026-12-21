@@ -34,7 +34,7 @@ from .radio import LIST_SIZE, RadioBrowser, RadioError
 from .radio_ui import RadioControls
 from .settings import SettingsStore
 from .settings_ui import SettingsView, settings_embed
-from .voice import ensure_voice
+from .voice import ensure_voice, join_while
 
 log = logging.getLogger("noteblock")
 
@@ -182,7 +182,13 @@ class Music(commands.Cog):
         await interaction.response.defer(thinking=True, ephemeral=quiet)
 
         try:
-            tracks = await sources.resolve(query, self.bot.spotify, self.bot.http_session)
+            # Connecting to voice and looking the track up are both slow: do them together.
+            tracks, error = await join_while(
+                self.bot,
+                interaction.guild,
+                channel,
+                self._lookup(query),
+            )
         except sources.SourceError as e:
             await interaction.followup.send(f"{e}", suppress_embeds=True)
             return
@@ -190,8 +196,7 @@ class Music(commands.Cog):
             log.exception("Failed to resolve %r", query)
             await interaction.followup.send("Something went wrong while looking up the track.")
             return
-
-        if error := await ensure_voice(self.bot, interaction.guild, channel):
+        if error:
             await interaction.followup.send(error)
             return
 
@@ -229,6 +234,16 @@ class Music(commands.Cog):
             player.add(t)
         if msg:
             await interaction.followup.send(msg, suppress_embeds=True)
+
+    async def _lookup(self, query: str) -> sources.TrackList:
+        """Resolve ``query``; the first track's stream lookup is started right away (in the
+        background) so that it is done, or well on its way, when the voice connection is up."""
+        tracks = await sources.resolve(query, self.bot.spotify, self.bot.http_session)
+        head = tracks[0]
+        if not head.fresh:
+            task = asyncio.ensure_future(head.resolve())
+            task.add_done_callback(lambda t: t.cancelled() or t.exception())  # retrieved
+        return tracks
 
     @app_commands.command(name="skip", description="Skip the current track")
     @app_commands.guild_only()
