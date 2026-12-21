@@ -15,8 +15,6 @@ if TYPE_CHECKING:
 
 log = logging.getLogger(__name__)
 
-NEED_PERMISSION = "You need the Manage Server permission."
-
 # key -> (name, [(value, label, description)])
 CHOICES: dict[str, tuple[str, list[tuple[str, str, str]]]] = {
     "style": (
@@ -65,11 +63,6 @@ def settings_embed(settings: GuildSettings) -> discord.Embed:
     )
 
 
-def allowed(interaction: discord.Interaction) -> bool:
-    perms = interaction.permissions
-    return perms.manage_guild or perms.administrator
-
-
 class _Choice(discord.ui.Select):
     def __init__(self, key: str, current: str) -> None:
         name, choices = CHOICES[key]
@@ -99,8 +92,11 @@ class SettingsView(SafeErrors, discord.ui.View):
             self.add_item(_Choice(key, shown(current, key)))
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
-        if interaction.user.id != self.user_id or not allowed(interaction):
-            await interaction.response.send_message(NEED_PERMISSION, ephemeral=True)
+        if interaction.user.id != self.user_id:
+            await interaction.response.send_message(
+                "This menu belongs to someone else. Use /settings to open your own.",
+                ephemeral=True,
+            )
             return False
         return True
 

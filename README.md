@@ -69,7 +69,7 @@
 | `/stop` | Stops playback, clears the queue and leaves the channel. |
 | `/filter ...` | Audio filters, applied live. See [Audio filters](#audio-filters). |
 | `/radio [query] [country] [genre]` | Plays an internet radio station. See [Radio](#radio). |
-| `/settings` | Panel style, button labels, quiet mode and sticky panel of this server (Manage Server permission). See [Settings](#settings). |
+| `/settings` | Panel style, button labels, quiet mode and sticky panel of this server (any member). See [Settings](#settings). |
 
 ### The Now playing panel
 
@@ -117,7 +117,7 @@ All commands are guild-only (they are not available in DMs). The bot's reply mes
 
 ### Settings
 
-`/settings` (members with the Manage Server permission; others get a private notice) opens a private menu with one dropdown per setting. A change is saved and applied at once: the live panel is redrawn in the new style.
+`/settings` (any member of the server can use it) opens a private menu with one dropdown per setting. A change is saved and applied at once: the live panel is redrawn in the new style.
 
 | Setting | Values | Meaning |
 |---|---|---|
@@ -237,6 +237,7 @@ Limits and behavior:
 │   ├── panel.py              # Now playing panel: live updates, sticky re-send, buttons
 │   ├── settings.py           # Per-server settings and their JSON file
 │   ├── settings_ui.py        # The /settings menu
+│   ├── voice.py              # Joining voice with stale-client cleanup, one retry and gateway recycling
 │   ├── styles.py             # Panel styles: compact, minimal, retro, card
 │   ├── player.py             # Per-server queue and playback loop, idle timeout
 │   ├── radio.py              # Internet radio: Radio Browser client, stream source, radio session
@@ -471,6 +472,9 @@ heroku logs --tail -a my-noteblock
 `SPOTIFY_*`, `YTDLP_COOKIES_B64` and the other variables from [Configuration](#configuration) are set the same way with `heroku config:set`.
 
 ## Troubleshooting
+
+**"Can't reach Discord voice right now (network)" after a network outage.**
+After a Wi-Fi or DNS outage the gateway can resume while the voice handshake never completes. `/play` and `/radio` then remove any half-connected voice client, connect with a 12 second timeout and retry once. If both attempts fail and the bot has the Connect and Speak permissions, the reply is the network message and the log has a `Voice connect failed twice` warning with the exception type. When two requests fail like this within 2 minutes, the bot closes its gateway connection (code 4000, the same thing discord.py does when the heartbeat stops) so that it reconnects and resumes; just try again after a few seconds. Missing permissions give the "Check my permissions (Connect/Speak)" message at once.
 
 **YouTube: "Sign in to confirm you're not a bot".**
 When YouTube shows this check, the bot stops contacting YouTube for 10 minutes (a circuit breaker, logged once as a warning). In that time Spotify tracks, albums, playlists, artists and plain-text queries are played from SoundCloud instead: the first search result that is longer than 35 seconds, is not a 30-second preview and, when the duration is known (Spotify), is within 15 seconds of it. If SoundCloud has no suitable match the track is skipped. Direct YouTube links and YouTube channels are rejected or skipped, with one notice per server for each block window; SoundCloud links keep working and the queue is not cleared. After 10 minutes YouTube is tried again. To make YouTube work again, refresh the cookies as described below.
