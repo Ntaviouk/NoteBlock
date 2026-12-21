@@ -2,8 +2,10 @@
 
 A server's :class:`TrackCache` keeps the audio of the tracks around the one that is playing in a
 temp directory: the one that just finished (``previous``), the playing one (for seeking) and the
-next one. Tracks are downloaded one at a time by ``python -m yt_dlp --load-info-json`` (so the
-extraction that resolved the track is not repeated) and keep their original container and codec.
+next one. Tracks are downloaded one at a time, in this process from the stream URL the lookup
+found (see ``streaming.py``) or, when that is not possible, by ``python -m yt_dlp
+--load-info-json`` (so the extraction that resolved the track is not repeated). They keep their
+original container and codec.
 """
 
 from __future__ import annotations
@@ -13,15 +15,25 @@ import contextlib
 import json
 import logging
 import os
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 from collections.abc import Callable, Iterable
 from typing import TYPE_CHECKING
 
 from .sources import ytdlp_cli_args
+from .streaming import (
+    HttpStream,
+    StreamError,
+    direct_kind,
+    download_to_file,
+    request_headers,
+    start_delay,
+)
 
 if TYPE_CHECKING:
     from .sources import Track
@@ -84,14 +96,117 @@ def _estimated_size(track: Track) -> int | None:
     return int(size) if size else None
 
 
+_REFUSED = "refused"  # _download_direct: the server refused the URL (yt-dlp would be refused too)
+
+
+def _download_direct(track: Track, work: str, cancelled: threading.Event) -> str | None:
+    """Download ``track`` in this process (see ``streaming.py``); the file inside ``work``.
+
+    None when its format needs yt-dlp or the download failed (the caller falls back to it).
+    """
+    info = track.info or {}
+    if direct_kind(info) != "http":
+        return None
+    ext = re.sub(r"[^A-Za-z0-9]", "", str(info.get("ext") or "")) or "audio"
+    size = info.get("filesize")
+    started = time.monotonic()
+    stream = HttpStream(
+        info["url"],
+        request_headers(info),
+        not_before=time.time() + start_delay(info),
+        size=size if isinstance(size, int) and size > 0 else None,
+    )
+    path = os.path.join(work, f"out.{ext}")
+    try:
+        written = download_to_file(stream, path + ".part", cancelled, DOWNLOAD_TIMEOUT)
+    except (InterruptedError, StreamError, TimeoutError, OSError) as e:
+        with contextlib.suppress(OSError):
+            os.remove(path + ".part")  # yt-dlp would try to resume from it
+        if isinstance(e, StreamError) and e.status in (401, 403, 404, 410):
+            log.warning("Direct download of %r failed (%s)", track.title, e)
+            return _REFUSED
+        if not isinstance(e, InterruptedError):
+            log.warning("Direct download of %r failed (%s); using yt-dlp", track.title, e)
+        return None
+    os.replace(path + ".part", path)
+    log.debug(
+        "Cached %r directly: %d bytes in %.1fs", track.title, written, time.monotonic() - started
+    )
+    return path
+
+
+def tail_of(path: str) -> str:
+    """The last few non-empty lines of a text file (yt-dlp's stderr), joined; "" if unreadable."""
+    try:
+        with open(path, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            f.seek(max(f.tell() - 4096, 0))
+            text = f.read().decode("utf-8", "replace")
+    except OSError:
+        return ""
+    return " | ".join(ln.strip() for ln in text.splitlines() if ln.strip())[-600:]
+
+
+def _download_ytdlp(track: Track, work: str, cancelled: threading.Event) -> str | None:
+    """Download ``track`` with a yt-dlp process (extraction is skipped: it gets the info)."""
+    proc: subprocess.Popen | None = None
+    try:
+        info_file = os.path.join(work, "info.json")
+        with open(info_file, "w", encoding="utf-8") as f:
+            json.dump(track.info, f)  # pre-signed URLs: no cookies needed
+        errors = open(os.path.join(work, "stderr.txt"), "wb")  # noqa: SIM115
+        proc = subprocess.Popen(
+            [
+                sys.executable,
+                "-m",
+                "yt_dlp",
+                *ytdlp_cli_args(to_file=True, plain=track.plain),
+                *("-o", "out.%(ext)s"),
+                *("--load-info-json", info_file),
+            ],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=errors,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            cwd=work,
+        )
+        errors.close()
+        waited = 0.0
+        while True:
+            try:
+                proc.wait(0.2)
+                break
+            except subprocess.TimeoutExpired:
+                waited += 0.2
+                if cancelled.is_set() or waited > DOWNLOAD_TIMEOUT:
+                    return None
+        if proc.returncode != 0:
+            log.warning(
+                "Caching %r failed (yt-dlp exit code %s): %s",
+                track.title,
+                proc.returncode,
+                tail_of(os.path.join(work, "stderr.txt")) or "no output",
+            )
+            return None
+        for name in os.listdir(work):
+            stem, ext = os.path.splitext(name)
+            if stem == "out" and ext not in (".part", ".ytdl", ""):
+                return os.path.join(work, name)
+        log.warning("Caching %r produced no file", track.title)
+        return None
+    finally:
+        if proc is not None and proc.poll() is None:
+            stop_process(proc)
+
+
 def _download_blocking(track: Track, directory: str, cancelled: threading.Event) -> str | None:
     """Download ``track`` into ``directory``; the path of the finished file, None on failure.
 
-    yt-dlp writes ``<uid>.*.dl/out.<ext>.part`` and renames it when it is complete; the file is then
+    The audio is fetched in this process when its stream URL allows it, else (or if that fails)
+    by yt-dlp. A scratch directory ``<uid>.*.dl`` holds the partial file; the finished file is then
     moved to ``<uid>.<ext>``, so a file with that name is always whole.
     """
     work = None
-    proc: subprocess.Popen | None = None
     try:
         work = tempfile.mkdtemp(prefix=f"{track.uid}.", suffix=".dl", dir=directory)
         while not _DOWNLOAD_LOCK.acquire(timeout=0.2):
@@ -100,47 +215,17 @@ def _download_blocking(track: Track, directory: str, cancelled: threading.Event)
         try:
             if cancelled.is_set():
                 return None
-            info_file = os.path.join(work, "info.json")
-            with open(info_file, "w", encoding="utf-8") as f:
-                json.dump(track.info, f)  # pre-signed URLs: no cookies needed
-            proc = subprocess.Popen(
-                [
-                    sys.executable,
-                    "-m",
-                    "yt_dlp",
-                    *ytdlp_cli_args(to_file=True, plain=track.plain),
-                    *("-o", "out.%(ext)s"),
-                    *("--load-info-json", info_file),
-                ],
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-                cwd=work,
-            )
-            waited = 0.0
-            while True:
-                try:
-                    proc.wait(0.2)
-                    break
-                except subprocess.TimeoutExpired:
-                    waited += 0.2
-                    if cancelled.is_set() or waited > DOWNLOAD_TIMEOUT:
-                        return None
-            if proc.returncode != 0:
-                log.warning("Caching %r failed (yt-dlp exit code %s)", track.title, proc.returncode)
+            found = _download_direct(track, work, cancelled)
+            if found == _REFUSED:
                 return None
-            for name in os.listdir(work):
-                stem, ext = os.path.splitext(name)
-                if stem == "out" and ext not in (".part", ".ytdl", ""):
-                    final = os.path.join(directory, f"{track.uid}{ext}")
-                    os.replace(os.path.join(work, name), final)
-                    return final
-            log.warning("Caching %r produced no file", track.title)
-            return None
+            if found is None and not cancelled.is_set():
+                found = _download_ytdlp(track, work, cancelled)
+            if found is None:
+                return None
+            final = os.path.join(directory, f"{track.uid}{os.path.splitext(found)[1]}")
+            os.replace(found, final)
+            return final
         finally:
-            if proc is not None and proc.poll() is None:
-                stop_process(proc)
             _DOWNLOAD_LOCK.release()
     except (OSError, TypeError, ValueError) as e:
         log.warning("Caching %r failed: %s", track.title, e)
@@ -240,6 +325,24 @@ class TrackCache:
             log.info("Audio cache is full; not caching %r", track.title)
             return None
         os.makedirs(self.dir, exist_ok=True)
+        for attempt in (1, 2):
+            path = await self._download(track)
+            if path is not None or attempt == 2:
+                return path
+            # A refused stream URL: one more try with a fresh lookup, by yt-dlp's default clients.
+            log.info("Caching %r failed; looking it up again", track.title)
+            try:
+                if track.plain:
+                    track.invalidate()
+                    await track.resolve()
+                else:
+                    await track.retry_plain()
+            except Exception as e:
+                log.debug("Caching %r: lookup failed: %s", track.title, e)
+                return None
+        return None
+
+    async def _download(self, track: Track) -> str | None:
         cancelled = threading.Event()
         future = asyncio.ensure_future(
             asyncio.to_thread(_download_blocking, track, self.dir, cancelled)

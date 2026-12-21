@@ -25,6 +25,8 @@ from urllib.parse import parse_qs, urlparse
 import aiohttp
 import yt_dlp
 
+from .ttlcache import TTLCache
+
 if TYPE_CHECKING:
     import discord
 
@@ -36,6 +38,11 @@ STREAM_URL_TTL = 5 * 60  # seconds a resolved stream URL is trusted before re-ex
 # googlevideo URLs say when they expire; trust them until then minus a margin, for at most this long
 YOUTUBE_URL_MARGIN = 10 * 60
 YOUTUBE_URL_MAX_TTL = 60 * 60
+# Extraction results are remembered, so a repeated query (or a repeated track) costs no lookup.
+LOOKUP_CACHE_SIZE = 256
+LOOKUP_CACHE_TTL = 30 * 60  # at most; never longer than the stream URL is trusted
+LOOKUP_CACHE_SHORT_TTL = 60  # for sources whose stream URLs carry no expiry (see _lookup_ttl)
+SEARCH_MAP_TTL = 24 * 60 * 60  # "ytsearch1:..." query -> the YouTube video it found
 # Prefer Opus so the player can remux it as-is instead of re-encoding. Shared by the extraction
 # (Track.resolve) and the yt-dlp download process so both pick the same format. Only directly
 # downloadable (http/https) audio qualifies: videos with auto-dubbed audio list HLS (m3u8) tracks
@@ -409,6 +416,52 @@ class _SilentLogger:
     warning = error = debug
 
 
+_LOOKUPS: TTLCache[dict] = TTLCache(LOOKUP_CACHE_SIZE)  # (query, plain) -> info of a video
+_SEARCH_MAP: TTLCache[str] = TTLCache(1024)  # "ytsearch1:..." query -> YouTube video id
+
+
+def forget_lookup(query: str) -> None:
+    """Drop the remembered lookups of ``query`` (its stream URL turned out not to work)."""
+    for plain in (False, True):
+        _LOOKUPS.pop((query, plain))
+
+
+def _lookup_ttl(info: dict) -> float:
+    """How long ``info`` may be reused: as long as its stream URL is trusted, within limits.
+
+    A stream URL without a known expiry is only trusted for ``STREAM_URL_TTL`` after the lookup,
+    and a track resolved from this cache starts that clock again, so those are kept briefly.
+    """
+    url = info.get("url") or ""
+    ttl = stream_url_ttl(url)
+    if ttl == STREAM_URL_TTL:
+        return LOOKUP_CACHE_SHORT_TTL
+    return min(ttl, LOOKUP_CACHE_TTL)
+
+
+def _remember(query: str, plain: bool, info: dict, *, flat: bool) -> None:
+    """Remember a single video's info (or a search's first result) under ``query``."""
+    video = info
+    if "entries" in info:
+        entries = [e for e in info["entries"] if e]
+        if flat or not query.startswith("ytsearch") or not entries:
+            return
+        video = entries[0]
+    if not video.get("url") or video.get("_type") in ("url", "playlist"):
+        return
+    ttl = _lookup_ttl(video)
+    if ttl <= 0:
+        return
+    _LOOKUPS.put((query, plain), info, ttl)
+    if (
+        query.startswith("ytsearch1:")
+        and video is not info
+        and video.get("extractor_key") == "Youtube"
+        and video.get("id")
+    ):
+        _SEARCH_MAP.put(query, str(video["id"]), SEARCH_MAP_TTL)
+
+
 async def _extract(
     query: str,
     *,
@@ -419,9 +472,42 @@ async def _extract(
 ) -> dict:
     """``quiet_errors`` stops yt-dlp printing failures itself; they are still raised.
 
-    ``plain`` skips the fast player clients and selects ``PLAIN_AUDIO_FORMAT``.
+    ``plain`` skips the fast player clients and selects ``PLAIN_AUDIO_FORMAT``. Results for single
+    videos and searches are served from a short-lived cache (see ``_remember``); a search whose
+    first result is known skips the search and extracts that video directly.
     """
+    if (cached := _LOOKUPS.get((query, plain))) is not None:
+        log.debug("Lookup cache hit for %r", query)
+        return cached
+    if not flat and query.startswith("ytsearch1:") and (video_id := _SEARCH_MAP.get(query)):
+        try:
+            info = await _extract(
+                f"https://www.youtube.com/watch?v={video_id}", flat=False, plain=plain
+            )
+        except YouTubeBlockedError:
+            raise
+        except SourceError as e:
+            log.info("Remembered result of %r no longer works (%s); searching again", query, e)
+            _SEARCH_MAP.pop(query)
+        else:
+            result = {"entries": [info]}
+            _remember(query, plain, result, flat=False)
+            return result
+    info = await _extract_uncached(
+        query, flat=flat, limit=limit, quiet_errors=quiet_errors, plain=plain
+    )
+    _remember(query, plain, info, flat=flat)
+    return info
 
+
+async def _extract_uncached(
+    query: str,
+    *,
+    flat: bool,
+    limit: int,
+    quiet_errors: bool,
+    plain: bool,
+) -> dict:
     def run(fast: bool) -> dict | None:
         opts = _ydl_opts(flat=flat, limit=limit, fast=fast, plain=plain)
         if quiet_errors:
@@ -590,7 +676,13 @@ class Track:
         """Look the track up again with yt-dlp's default clients and ``PLAIN_AUDIO_FORMAT``."""
         self.plain = True
         self.stream_url = None
+        forget_lookup(self.query)
         await self.resolve()
+
+    def invalidate(self) -> None:
+        """The stream URL didn't work: forget it, and anything remembered about it."""
+        self.stream_url = None
+        forget_lookup(self.query)
 
     async def _refresh(self) -> None:
         self.apply_info(await self._lookup())
