@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from typing import TYPE_CHECKING
 
 import discord
@@ -28,7 +29,7 @@ from .styles import (
     progress_bar,
     render,
     render_panel,
-    split_title,
+    track_labels,
 )
 
 if TYPE_CHECKING:
@@ -37,7 +38,9 @@ if TYPE_CHECKING:
 
 log = logging.getLogger(__name__)
 
-PANEL_INTERVAL = 10.0  # seconds between progress edits of the live panel
+PANEL_INTERVAL = 5.0  # seconds between progress edits of the live panel
+MARKER_DRIFT = 2  # seconds a countdown timestamp may drift before the panel adopts a new one
+DEFAULT_BACKOFF = 10.0  # seconds of no edits after a rate-limit answer without retry_after
 NO_MENTIONS = discord.AllowedMentions.none()  # a title can't ping anybody
 
 # button labels: (previous, pause, resume, next, stop) per labels setting and panel kind
@@ -53,6 +56,18 @@ def button_labels(labels: str, kind: str, *, paused: bool) -> tuple[str, str, st
     """(previous, pause/resume, next, stop) button labels."""
     prev, pause, resume, nxt, stop = LABELS.get((labels, kind), LABELS[("text", kind)])
     return prev, resume if paused else pause, nxt, stop
+
+
+def _retry_after(error: discord.HTTPException) -> float:
+    """Seconds Discord asks to wait after a 429 (never less than one tick)."""
+    value = getattr(error, "retry_after", None)
+    if value is None:
+        headers = getattr(getattr(error, "response", None), "headers", None) or {}
+        value = headers.get("Retry-After")
+    try:
+        return max(float(value), PANEL_INTERVAL)
+    except (TypeError, ValueError):
+        return DEFAULT_BACKOFF
 
 
 # --------------------------------------------------------------------------- live panel
@@ -85,6 +100,8 @@ class Panel:
         self._lock = asyncio.Lock()  # edits are serialized, so the final state always wins
         self._key: tuple | None = None  # what the message shows now
         self._task: asyncio.Task | None = None
+        self._marker: int | None = None  # the timestamp shown (see _stable)
+        self._quiet_until = 0.0  # monotonic time before which timed refreshes are skipped
         self._show_view(self.state())
 
     @property
@@ -98,7 +115,21 @@ class Panel:
         position = player.position if live else self._frozen
         if status is None:
             status = "PAUSED" if paused else "PLAYING"
-        title, subtitle = split_title(track.title, track.webpage_url)
+        title, subtitle = track_labels(
+            track.title,
+            track.webpage_url,
+            name=getattr(track, "name", ""),
+            artist=getattr(track, "artist", ""),
+            uploader=getattr(track, "uploader", ""),
+        )
+        ends_at = None
+        if live and not paused and not final and status == "PLAYING" and track.duration:
+            speed = getattr(getattr(player, "filters", None), "speed", 1.0) or 1.0
+            left = (track.duration - position) / speed
+            if left > 0:
+                ends_at = self._stable(time.time() + left)
+        if ends_at is None:
+            self._marker = None
         head = player.upcoming[0] if player.upcoming else None
         return PanelState(
             title=title,
@@ -117,7 +148,17 @@ class Panel:
             thumbnail=track.thumbnail,
             requester=track.requester,
             requester_name=track.requester_name,
+            ends_at=ends_at,
         )
+
+    def _stable(self, raw: float) -> int:
+        """``raw`` as whole seconds, but the previous value while it is within MARKER_DRIFT of it,
+        so the rendered panel (and the "unchanged" check) isn't defeated by timing jitter."""
+        value = round(raw)
+        if self._marker is not None and abs(value - self._marker) <= MARKER_DRIFT:
+            return self._marker
+        self._marker = value
+        return value
 
     def payload(self, state: PanelState | None = None) -> Rendered:
         """The message content and/or embed for ``state`` in the server's style."""
@@ -177,10 +218,18 @@ class Panel:
             key = self._key_of(state)
             if key == self._key and not force:
                 return
+            if not force and time.monotonic() < self._quiet_until:
+                return  # rate limited a moment ago: skip this tick
             self._show_view(state)
             try:
                 await self.message.edit(**self.fields(self.payload(state)), view=self.view)
-            except discord.HTTPException as e:  # deleted, or no permission any more
+            except discord.HTTPException as e:
+                if e.status == 429:  # rate limited: wait it out, the panel is fine
+                    delay = _retry_after(e)
+                    self._quiet_until = time.monotonic() + delay
+                    log.info("Panel edit rate limited; pausing updates for %.0fs", delay)
+                    return
+                # deleted, or no permission any more
                 log.info("Stopping the panel updates: %s", e)
                 self.stop_updates()
                 self.player.forget_panel(self)

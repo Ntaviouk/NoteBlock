@@ -9,6 +9,7 @@ persistent (fixed custom ids, registered at startup) and only the latest panel's
 from __future__ import annotations
 
 import logging
+import time
 from typing import TYPE_CHECKING
 
 import discord
@@ -81,6 +82,11 @@ class RadioPanel(Panel):
             station, hist = self._snapshot
         if status is None:
             status = "PAUSED" if paused else "PLAYING"
+        started_at = None
+        if live and not paused and not final and status == "PLAYING":
+            started_at = self._stable(time.time() - session.elapsed)
+        else:
+            self._marker = None
         place = station.countrycode or station.country if station else ""
         homepage = station.homepage if station else ""
         return PanelState(
@@ -98,6 +104,7 @@ class RadioPanel(Panel):
             tags=", ".join(station.tags[:TAG_COUNT]) if station and station.tags else "",
             hist=hist,
             offline=session.offline,
+            started_at=started_at,
         )
 
     def _show_view(self, state: PanelState) -> None:
