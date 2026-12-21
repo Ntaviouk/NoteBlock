@@ -108,7 +108,7 @@ def _download_blocking(track: Track, directory: str, cancelled: threading.Event)
                     sys.executable,
                     "-m",
                     "yt_dlp",
-                    *ytdlp_cli_args(to_file=True),
+                    *ytdlp_cli_args(to_file=True, plain=track.plain),
                     *("-o", "out.%(ext)s"),
                     *("--load-info-json", info_file),
                 ],

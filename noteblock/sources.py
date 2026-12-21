@@ -37,8 +37,19 @@ STREAM_URL_TTL = 5 * 60  # seconds a resolved stream URL is trusted before re-ex
 YOUTUBE_URL_MARGIN = 10 * 60
 YOUTUBE_URL_MAX_TTL = 60 * 60
 # Prefer Opus so the player can remux it as-is instead of re-encoding. Shared by the extraction
-# (Track.resolve) and the yt-dlp download process so both pick the same format.
-AUDIO_FORMAT = "bestaudio[acodec=opus]/bestaudio/best"
+# (Track.resolve) and the yt-dlp download process so both pick the same format. Only directly
+# downloadable (http/https) audio qualifies: videos with auto-dubbed audio list HLS (m3u8) tracks
+# that don't stream through ``-o -``, and "DRC" variants are dynamic-range-compressed copies.
+AUDIO_FORMAT = (
+    "bestaudio[acodec=opus][protocol^=http][format_id!*=drc]"
+    "/bestaudio[protocol^=http][format_id!*=drc]"
+    "/bestaudio[protocol^=http]/bestaudio/best"
+)
+# Original language first (not an auto-dub), then plain https over any other protocol; the rest
+# of yt-dlp's default order (quality, codec, bitrate...) applies as usual.
+AUDIO_SORT = ("lang", "proto:https")
+# Second attempt when the first yields no audio: yt-dlp's own clients, the plainest selector.
+PLAIN_AUDIO_FORMAT = "bestaudio[protocol^=http]/bestaudio/best"
 # YouTube player clients used when a PO token provider is configured (YTDLP_PLAYER_CLIENTS
 # overrides them). "default" is whatever yt-dlp currently picks for the session (with cookies:
 # tv_samsung, web_embedded, web). Several of those need a GVS PO token, which the provider now
@@ -309,17 +320,21 @@ def check_pot_provider(timeout: float = 3.0, *, quiet: bool = False) -> bool | N
     return True
 
 
-def ytdlp_cli_args(cookies: str | None = None, *, to_file: bool = False) -> list[str]:
+def ytdlp_cli_args(
+    cookies: str | None = None, *, to_file: bool = False, plain: bool = False
+) -> list[str]:
     """Arguments for ``python -m yt_dlp`` that make it stream the best audio track to stdout.
 
     ``cookies`` is a private cookie file (see :func:`private_cookie_copy`). It is only needed when
     yt-dlp extracts by itself: ``--load-info-json`` downloads pre-signed stream URLs.
 
     With ``to_file`` the caller adds ``-o <template>`` itself and yt-dlp keeps its usual ``.part``
-    file until the download is complete.
+    file until the download is complete. ``plain`` is the retry selection (``PLAIN_AUDIO_FORMAT``,
+    yt-dlp's default clients and format order).
     """
     args = [
-        *("-f", AUDIO_FORMAT),
+        *("-f", PLAIN_AUDIO_FORMAT if plain else AUDIO_FORMAT),
+        *(() if plain else ("-S", ",".join(AUDIO_SORT))),
         *(() if to_file else ("-o", "-", "--no-part")),
         "--quiet",
         "--no-warnings",
@@ -328,7 +343,7 @@ def ytdlp_cli_args(cookies: str | None = None, *, to_file: bool = False) -> list
     ]
     if cookies:
         args += ["--cookies", cookies]
-    for ie_key, ie_args in youtube_extractor_args().items():
+    for ie_key, ie_args in youtube_extractor_args(fast=not plain).items():
         # Only matters when yt-dlp has to extract by itself (no info file); same as in-process.
         for name, values in ie_args.items():
             args += ["--extractor-args", f"{ie_key}:{name}={','.join(values)}"]
@@ -348,9 +363,11 @@ def _ydl(opts: dict):
         yield ydl
 
 
-def _ydl_opts(*, flat: bool, limit: int = MAX_PLAYLIST_TRACKS, fast: bool = True) -> dict:
+def _ydl_opts(
+    *, flat: bool, limit: int = MAX_PLAYLIST_TRACKS, fast: bool = True, plain: bool = False
+) -> dict:
     opts = {
-        "format": AUDIO_FORMAT,
+        "format": PLAIN_AUDIO_FORMAT if plain else AUDIO_FORMAT,
         "quiet": True,
         "no_warnings": True,
         "noprogress": True,
@@ -358,6 +375,8 @@ def _ydl_opts(*, flat: bool, limit: int = MAX_PLAYLIST_TRACKS, fast: bool = True
         "source_address": "0.0.0.0",
         "extractor_retries": 2,
     }
+    if not plain:
+        opts["format_sort"] = list(AUDIO_SORT)
     if flat:
         opts["extract_flat"] = "in_playlist"
         opts["playlistend"] = limit
@@ -391,12 +410,20 @@ class _SilentLogger:
 
 
 async def _extract(
-    query: str, *, flat: bool, limit: int = MAX_PLAYLIST_TRACKS, quiet_errors: bool = False
+    query: str,
+    *,
+    flat: bool,
+    limit: int = MAX_PLAYLIST_TRACKS,
+    quiet_errors: bool = False,
+    plain: bool = False,
 ) -> dict:
-    """``quiet_errors`` stops yt-dlp printing failures itself; they are still raised."""
+    """``quiet_errors`` stops yt-dlp printing failures itself; they are still raised.
+
+    ``plain`` skips the fast player clients and selects ``PLAIN_AUDIO_FORMAT``.
+    """
 
     def run(fast: bool) -> dict | None:
-        opts = _ydl_opts(flat=flat, limit=limit, fast=fast)
+        opts = _ydl_opts(flat=flat, limit=limit, fast=fast, plain=plain)
         if quiet_errors:
             opts["logger"] = _SilentLogger()
         with _ydl(opts) as ydl:
@@ -406,11 +433,13 @@ async def _extract(
         raise YouTubeBlockedError
     try:
         try:
-            info = await asyncio.to_thread(run, True)
+            info = await asyncio.to_thread(run, not plain)
         except yt_dlp.utils.DownloadError as e:
             # The fast client can't play everything (age limits, some regions): try yt-dlp's own
             # choice before giving up. A bot check is final either way.
-            if not (is_youtube_query(query) and uses_fast_clients()) or BOT_CHECK_RE.search(str(e)):
+            if plain or not (is_youtube_query(query) and uses_fast_clients()):
+                raise
+            if BOT_CHECK_RE.search(str(e)):
                 raise
             log.info(
                 "Fast player client failed for %r (%s); retrying with the defaults",
@@ -497,6 +526,7 @@ class Track:
     headers: dict[str, str] = field(default_factory=dict)
     acodec: str | None = None  # audio codec of the resolved format, e.g. "opus"
     abr: float | None = None  # its average bitrate in kbps, if known
+    plain: bool = False  # resolved/downloaded with the retry selection (PLAIN_AUDIO_FORMAT)
     resolved_at: float = 0.0
     ttl: float = STREAM_URL_TTL  # seconds after resolved_at that stream_url is still trusted
     # Names this track's cached audio file (see cache.py).
@@ -538,6 +568,12 @@ class Track:
         # Shielded: a caller that gives up (e.g. a cancelled prefetch) doesn't abort the lookup.
         await asyncio.shield(task)
 
+    async def retry_plain(self) -> None:
+        """Look the track up again with yt-dlp's default clients and ``PLAIN_AUDIO_FORMAT``."""
+        self.plain = True
+        self.stream_url = None
+        await self.resolve()
+
     async def _refresh(self) -> None:
         self.apply_info(await self._lookup())
         if not self.stream_url:
@@ -558,7 +594,7 @@ class Track:
         return await self._extract_first()
 
     async def _extract_first(self) -> dict:
-        info = await _extract(self.query, flat=False)
+        info = await _extract(self.query, flat=False, plain=self.plain)
         if "entries" in info:
             entries = [e for e in info["entries"] if e]
             if not entries:

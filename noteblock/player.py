@@ -187,6 +187,7 @@ class YTDLPAudio(BufferedOpusAudio):
         page_url: str,
         *,
         info: dict | None = None,
+        plain: bool = False,
         copy: bool,
         bitrate: int,
         start: float = 0.0,
@@ -198,7 +199,7 @@ class YTDLPAudio(BufferedOpusAudio):
         self._workdir: str | None = tempfile.mkdtemp(prefix="noteblock-")
         self._ytdlp: subprocess.Popen | None = None
         try:
-            self._ytdlp = self._spawn(page_url, info)
+            self._ytdlp = self._spawn(page_url, info, plain)
             super().__init__(
                 self._ytdlp.stdout,
                 pipe=True,
@@ -211,7 +212,7 @@ class YTDLPAudio(BufferedOpusAudio):
             self._stop_ytdlp()
             raise
 
-    def _spawn(self, page_url: str, info: dict | None) -> subprocess.Popen:
+    def _spawn(self, page_url: str, info: dict | None, plain: bool) -> subprocess.Popen:
         target = [page_url]
         cookies = None
         if info is not None:
@@ -225,7 +226,7 @@ class YTDLPAudio(BufferedOpusAudio):
         if target == [page_url]:
             cookies = private_cookie_copy(self._workdir)  # never the shared file (see its docs)
         return subprocess.Popen(
-            [sys.executable, "-m", "yt_dlp", *ytdlp_cli_args(cookies), *target],
+            [sys.executable, "-m", "yt_dlp", *ytdlp_cli_args(cookies, plain=plain), *target],
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,  # never PIPE it undrained: a full pipe would stall yt-dlp
@@ -558,9 +559,20 @@ class GuildPlayer:
             log.warning("Cached audio of %r is unusable; streaming it instead", track.title)
             self.cache.discard(track)
         await track.resolve()
+        source = await self._stream(track, vc, start)
+        if source is None and not track.plain:
+            log.warning("No audio from %r; retrying with yt-dlp's default clients", track.title)
+            await track.retry_plain()
+            source = await self._stream(track, vc, start)
+        return source
+
+    async def _stream(
+        self, track: Track, vc: discord.VoiceClient, start: float
+    ) -> YTDLPAudio | None:
         source = YTDLPAudio(
             track.source_url or track.query,
             info=track.info,
+            plain=track.plain,
             copy=track.acodec == "opus",
             bitrate=self._bitrate(vc),
             start=start,
