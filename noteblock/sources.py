@@ -510,6 +510,11 @@ def _consume_exception(task: asyncio.Future) -> None:
         task.exception()
 
 
+def _text(value) -> str:
+    """A metadata value as a stripped string ("" for anything that isn't text)."""
+    return value.strip() if isinstance(value, str) else ""
+
+
 @dataclass
 class Track:
     title: str
@@ -520,6 +525,11 @@ class Track:
     duration: int | None = None
     webpage_url: str | None = None
     thumbnail: str | None = None
+    # What the panel shows: ``name``/``artist`` when the metadata is known (Spotify, or the
+    # artist/track tags of yt-dlp), else the title is split; ``uploader`` is the channel/user.
+    artist: str = ""
+    name: str = ""
+    uploader: str = ""
     requester: str = ""  # a mention of the member who asked for it
     requester_name: str = ""  # their display name (for footers, where a mention doesn't render)
     stream_url: str | None = None
@@ -545,7 +555,14 @@ class Track:
         self.abr = info.get("abr")
         self.source_url = info.get("webpage_url") or info.get("original_url") or self.source_url
         self.headers = info.get("http_headers") or {}
-        self.title = info.get("title") or self.title
+        if not self.search_terms:  # a Spotify track keeps its "Artist — Name" and metadata
+            self.title = info.get("title") or self.title
+            self.name = _text(info.get("track")) or self.name
+            self.artist = _text(info.get("artist")) or self.artist
+        self.uploader = (
+            _text(info.get("channel") or info.get("uploader") or info.get("creator"))
+            or self.uploader
+        )
         self.duration = _int(info.get("duration")) or self.duration
         self.webpage_url = self.webpage_url or info.get("webpage_url")
         self.thumbnail = info.get("thumbnail") or self.thumbnail
@@ -668,6 +685,7 @@ def _flat_tracks(entries: Iterable[dict | None]) -> list[Track]:
         tracks.append(
             Track(
                 title=e.get("title") or link,
+                uploader=_text(e.get("channel") or e.get("uploader")),
                 query=link,
                 duration=_int(e.get("duration")),
                 webpage_url=link,
@@ -926,6 +944,8 @@ class SpotifyResolver:
     @staticmethod
     def _make_track(artist: str, name: str, duration: int | None, link: str | None) -> Track:
         return Track(
+            artist=artist,
+            name=name,
             title=f"{artist} — {name}" if artist else name,
             query=f"ytsearch1:{artist} - {name} audio",
             search_terms=f"{artist} - {name}" if artist else name,

@@ -113,14 +113,36 @@ def line_bar(position: float, duration: int, cells: int) -> str:
     return "=" * done + ">" + "-" * (cells - done - 1)
 
 
-def split_title(title: str, webpage_url: str | None) -> tuple[str, str]:
-    """(song, artist-or-source) from a "Artist - Song" style title."""
+def split_title(title: str, webpage_url: str | None, source: str = "") -> tuple[str, str]:
+    """(song, artist-or-source) from a "Artist - Song" style title.
+
+    Without a separator the artist is ``source`` (the channel/uploader), else the site's host;
+    never the host of YouTube, which says nothing.
+    """
     for sep in (" - ", " — ", " – "):
         artist, found, song = title.partition(sep)
         if found and artist.strip() and song.strip():
             return song.strip(), artist.strip()
+    if source:
+        return title, source
     host = urlparse(webpage_url or "").netloc.lower().removeprefix("www.")
+    if host.removeprefix("m.").removeprefix("music.") in ("youtube.com", "youtu.be"):
+        host = ""
     return title, host
+
+
+def track_labels(
+    title: str,
+    webpage_url: str | None = None,
+    *,
+    name: str = "",
+    artist: str = "",
+    uploader: str = "",
+) -> tuple[str, str]:
+    """(song, artist) of a track: known metadata first, then the title, then the uploader."""
+    if name:
+        return name, artist or uploader
+    return split_title(title, webpage_url, uploader)
 
 
 def md(text: str, cap: int) -> str:
@@ -163,6 +185,8 @@ class PanelState:
     tags: str = ""  # radio: "rock, pop"
     hist: str | None = None  # radio: "3/10"
     offline: bool = False  # radio: the station list comes from the saved copy
+    ends_at: int | None = None  # unix time the playing track ends (shown as a live countdown)
+    started_at: int | None = None  # radio: unix time the station started
 
 
 @dataclass
@@ -179,6 +203,13 @@ class Rendered:
 def _tag(state: PanelState) -> str:
     """The status word appended to a progress line (nothing while it plays normally)."""
     return "" if state.status == "PLAYING" else state.status
+
+
+def _stamp(state: PanelState) -> str:
+    """A Discord timestamp that every client keeps counting by itself; "" when not applicable."""
+    if state.kind == "radio":
+        return f"on air since <t:{state.started_at}:R>" if state.started_at else ""
+    return f"ends <t:{state.ends_at}:R>" if state.ends_at else ""
 
 
 def _join(parts: list[str], sep: str) -> str:
@@ -207,7 +238,7 @@ def _compact_progress(state: PanelState) -> str:
 
 def _small_line(state: PanelState) -> str:
     """``next: ...  |  queue 3  |  bass+5`` as Discord small text; empty when nothing to say."""
-    parts = []
+    parts = [_stamp(state)]
     if state.kind == "radio":
         parts.append(md(state.tags, 50) if state.tags else "")
     else:
@@ -266,7 +297,10 @@ def render_minimal(state: PanelState) -> Rendered:
     if state.filter_text:
         parts.append(clean(state.filter_text))
     parts.append(_tag(state))
-    return Rendered(content=f"> {head}\n`{_join(parts, '   ')}`")
+    line = f"`{_join(parts, '   ')}`"
+    if stamp := _stamp(state):
+        line += " " + stamp
+    return Rendered(content=f"> {head}\n{line}")
 
 
 # --------------------------------------------------------------------------- retro
@@ -322,7 +356,10 @@ def render_retro(state: PanelState) -> Rendered:
     if state.filter_text:
         lines.append(_field("FILTER", state.filter_text))
     lines.append(rule)
-    return Rendered(content="```text\n" + "\n".join(lines) + "\n```")
+    text = "```text\n" + "\n".join(lines) + "\n```"
+    if stamp := _stamp(state):
+        text += "\n" + stamp  # outside the code block, where timestamps are rendered
+    return Rendered(content=text)
 
 
 def render_panel(state: PanelState) -> str:
@@ -339,6 +376,8 @@ def render_card(state: PanelState) -> Rendered:
     if state.subtitle:
         lines.append(md(state.subtitle, 80))
     lines.append(_compact_progress(state))
+    if stamp := _stamp(state):
+        lines.append(stamp)
     embed = discord.Embed(
         color=PANEL_COLOR,
         title=clean(state.title)[:256] or None,
@@ -394,4 +433,5 @@ __all__ = [
     "render",
     "render_panel",
     "split_title",
+    "track_labels",
 ]
