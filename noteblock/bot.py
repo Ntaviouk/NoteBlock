@@ -31,7 +31,8 @@ from .player import EMBED_COLOR, GuildPlayer, fmt_duration, loading_text, track_
 from .radio import LIST_SIZE, RadioBrowser, RadioError
 from .radio_ui import RadioControls
 from .settings import SettingsStore
-from .settings_ui import NEED_PERMISSION, SettingsView, allowed, settings_embed
+from .settings_ui import SettingsView, settings_embed
+from .voice import ensure_voice
 
 log = logging.getLogger("noteblock")
 
@@ -51,6 +52,7 @@ class NoteBlock(commands.Bot):
         )
         self.players: dict[int, GuildPlayer] = {}
         self.settings = SettingsStore()  # per-server settings (/settings)
+        self.voice_failures: list[float] = []  # monotonic times of failed voice connects
         self.http_session: aiohttp.ClientSession | None = None
         self.radio_browser = RadioBrowser(None)  # gets the shared session in setup_hook
         self.spotify = sources.SpotifyResolver(
@@ -174,16 +176,8 @@ class Music(commands.Cog):
             await interaction.followup.send("Something went wrong while looking up the track.")
             return
 
-        try:
-            if vc is None:
-                await channel.connect(self_deaf=True, timeout=20)
-            elif vc.channel != channel:
-                await vc.move_to(channel)
-        except (discord.ClientException, TimeoutError) as e:
-            log.warning("Voice connect failed: %s", e)
-            await interaction.followup.send(
-                "Can't connect to the voice channel. Check my permissions (Connect/Speak)."
-            )
+        if error := await ensure_voice(self.bot, interaction.guild, channel):
+            await interaction.followup.send(error)
             return
 
         player = self._player(interaction)
@@ -416,16 +410,8 @@ class Music(commands.Cog):
             await interaction.followup.send("No stations found.")
             return
 
-        try:
-            if vc is None:
-                await channel.connect(self_deaf=True, timeout=20)
-            elif vc.channel != channel:
-                await vc.move_to(channel)
-        except (discord.ClientException, TimeoutError) as e:
-            log.warning("Voice connect failed: %s", e)
-            await interaction.followup.send(
-                "Can't connect to the voice channel. Check my permissions (Connect/Speak)."
-            )
+        if error := await ensure_voice(self.bot, interaction.guild, channel):
+            await interaction.followup.send(error)
             return
 
         player = self._player(interaction)
@@ -460,11 +446,7 @@ class Music(commands.Cog):
         name="settings", description="Change how NoteBlock looks and behaves on this server"
     )
     @app_commands.guild_only()
-    @app_commands.default_permissions(manage_guild=True)
     async def settings_menu(self, interaction: discord.Interaction) -> None:
-        if not allowed(interaction):
-            await interaction.response.send_message(NEED_PERMISSION, ephemeral=True)
-            return
         settings = self.bot.settings.get(interaction.guild_id)
         await interaction.response.send_message(
             embed=settings_embed(settings),
