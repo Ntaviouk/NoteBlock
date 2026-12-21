@@ -13,13 +13,15 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 from typing import TYPE_CHECKING
 
 import discord
 
 from .cache import TrackCache, stop_process
 from .filters import NO_FILTERS, FilterSet, audio_options
-from .panel import Panel
+from .panel import NO_MENTIONS, Panel
+from .settings import DEFAULTS, GuildSettings
 from .sources import (
     SourceError,
     Track,
@@ -48,6 +50,8 @@ FRAME_SECONDS = 0.02  # every Opus packet the voice client sends is 20 ms of aud
 HISTORY_SIZE = 20  # played tracks remembered for "previous"
 PREVIOUS_RESTART_AFTER = 5  # seconds into a track after which "previous" restarts it instead
 FILTER_DEBOUNCE = 0.5  # seconds of quiet after the last /filter change before it is applied
+STICKY_AFTER = 5  # the panel moves to the bottom once this many messages are below it
+STICKY_COOLDOWN = 15.0  # seconds between two such moves of one server's panel
 
 
 class BufferedOpusAudio(discord.FFmpegOpusAudio):
@@ -309,12 +313,22 @@ class GuildPlayer:
         self._filter_task: asyncio.Task | None = None
         self._panels_shown = 0
         self._panel_tasks: set[asyncio.Task] = set()  # panels being turned into static records
+        # The last panel that became a static record and the task editing it: with the `quiet`
+        # setting the next panel replaces it instead of piling up below it.
+        self._record: tuple[Panel, asyncio.Task] | None = None
+        self._sticky_at = float("-inf")  # when the panel was last moved to the bottom
+        self._refresh_task: asyncio.Task | None = None
         self._blocked_notice = 0.0  # youtube_blocked_until() value the channel was told about
         # Look-ahead: the queue's head is resolved in the background while a track plays, and
         # its audio is downloaded into the cache (see _plan).
         self._prefetch_track: Track | None = None
         self._prefetch_task: asyncio.Task | None = None
         self.task = asyncio.create_task(self._loop(), name=f"player-{guild.id}")
+
+    @property
+    def settings(self) -> GuildSettings:
+        store = getattr(self.bot, "settings", None)
+        return store.get(self.guild.id) if store is not None else DEFAULTS
 
     @property
     def upcoming(self) -> list[Track]:
@@ -348,6 +362,11 @@ class GuildPlayer:
     def add(self, track: Track) -> None:
         self.queue.put_nowait(track)
         self._plan()
+        if self.settings.quiet and self.panel is not None:  # nothing else announces the queue
+            if self._refresh_task is None or self._refresh_task.done():
+                self._refresh_task = asyncio.create_task(
+                    self._refresh_panel(force=False), name=f"queue-refresh-{self.guild.id}"
+                )
 
     async def _say(
         self,
@@ -355,10 +374,16 @@ class GuildPlayer:
         *,
         embed: discord.Embed | None = None,
         view: discord.ui.View | None = None,
+        suppress: bool | None = None,
     ) -> discord.Message | None:
+        """Post a message; ``suppress`` hides link previews (default: when there is no embed)."""
         try:
             return await self.channel.send(
-                content, embed=embed, view=view, suppress_embeds=embed is None
+                content,
+                embed=embed,
+                view=view,
+                suppress_embeds=embed is None if suppress is None else suppress,
+                allowed_mentions=NO_MENTIONS,
             )
         except discord.HTTPException:
             log.warning("Can't send messages in %s", self.channel)
@@ -484,6 +509,8 @@ class GuildPlayer:
         content: str | None,
         embed: discord.Embed | None,
         view: discord.ui.View | None = None,
+        *,
+        suppress: bool | None = None,
     ) -> discord.Message | None:
         """Replace the track's "Loading…" reply with ``content``/``embed``, else send them.
 
@@ -493,10 +520,12 @@ class GuildPlayer:
         if message is not None:
             try:
                 extra = {"view": view} if view is not None else {}
-                return await message.edit(content=content, embed=embed, **extra)
+                return await message.edit(
+                    content=content, embed=embed, allowed_mentions=NO_MENTIONS, **extra
+                )
             except discord.HTTPException as e:  # deleted, or the interaction token expired
                 log.info("Can't edit the status message: %s", e)
-        return await self._say(content, embed=embed, view=view)
+        return await self._say(content, embed=embed, view=view, suppress=suppress)
 
     # ------------------------------------------------------------------ now playing panel
 
@@ -504,9 +533,13 @@ class GuildPlayer:
         """Post the panel of the track that just started (in place of its "Loading…" reply)."""
         if self.panel is not None:  # normally retired when the previous track ended
             self._retire_panel("FINISHED")
+        self.drop_record()
         panel = Panel(self, track, "AB"[self._panels_shown % 2])
         self._panels_shown += 1
-        message = await self._announce(track, None, panel.embed(), panel.view)
+        shown = panel.payload()
+        message = await self._announce(
+            track, shown.content, shown.embed, panel.view, suppress=False
+        )
         if message is None or self._closed or self.current is not track:
             panel.view.stop()
             panel.stop_updates()
@@ -521,6 +554,71 @@ class GuildPlayer:
         task = asyncio.create_task(panel.finish(status), name=f"panel-final-{self.guild.id}")
         self._panel_tasks.add(task)
         task.add_done_callback(self._panel_tasks.discard)
+        self._record = (panel, task)
+
+    def drop_record(self) -> None:
+        """With the `quiet` setting: delete the last static panel record, a new panel follows."""
+        record, self._record = self._record, None
+        if record is None or not self.settings.quiet:
+            return
+        panel, task = record
+        message = panel.message
+        if message is None:
+            return
+        deleter = asyncio.create_task(self._delete_after(task, message))
+        self._panel_tasks.add(deleter)
+        deleter.add_done_callback(self._panel_tasks.discard)
+
+    @staticmethod
+    async def _delete_after(task: asyncio.Task, message: discord.PartialMessage) -> None:
+        await asyncio.gather(task, return_exceptions=True)  # let its last edit finish first
+        try:
+            await message.delete()
+        except discord.HTTPException as e:
+            log.info("Can't delete the old panel: %s", e)
+
+    async def _show_loading(self, track: Track) -> None:
+        """Tell the channel that ``track`` is being prepared.
+
+        Normally inside the panel itself (status LOADING), which then becomes the real panel; the
+        `quiet` setting off keeps the separate "Loading…" text of /play.
+        """
+        if track.status_message is not None or not self.settings.quiet:
+            await self._set_status(track, loading_text(track))
+            return
+        if self.panel is not None:
+            self._retire_panel("FINISHED")
+        self.drop_record()
+        panel = Panel(self, track, "AB"[self._panels_shown % 2])
+        panel.view.stop()  # a throwaway used for drawing: the loading message has no buttons
+        shown = panel.payload(panel.state("LOADING"))
+        track.status_message = await self._say(shown.content, embed=shown.embed, suppress=False)
+
+    def note_message(self, message: discord.Message) -> None:
+        """A message was posted somewhere: move the panel to the bottom if it is buried (sticky)."""
+        panel = self.panel
+        if panel is None or not panel.active or panel.message is None:
+            return
+        if message.channel.id != panel.message.channel.id or message.id <= panel.message.id:
+            return
+        panel.below += 1
+        now = time.monotonic()
+        if (
+            not self.settings.sticky
+            or panel.below < STICKY_AFTER
+            or now - self._sticky_at < STICKY_COOLDOWN
+        ):
+            return
+        self._sticky_at = now
+        task = asyncio.create_task(panel.resend(), name=f"panel-sticky-{self.guild.id}")
+        self._panel_tasks.add(task)
+        task.add_done_callback(self._panel_tasks.discard)
+
+    async def apply_settings(self) -> None:
+        """Redraw the panel after a /settings change (style and button labels)."""
+        panel = self.panel
+        if panel is not None and panel.active:
+            await panel.refresh(force=True)
 
     def _retire_panel(self, status: str) -> None:
         """Turn the latest panel into a static record (the edit happens in the background)."""
@@ -534,11 +632,11 @@ class GuildPlayer:
         if self.panel is panel:
             self.panel = None
 
-    async def _refresh_panel(self) -> None:
+    async def _refresh_panel(self, *, force: bool = True) -> None:
         """Redraw the panel now (pause, resume, seek, previous)."""
         panel = self.panel
         if panel is not None and panel.is_current():
-            await panel.refresh(force=True)
+            await panel.refresh(force=force)
 
     async def _open(
         self, track: Track, vc: discord.VoiceClient, start: float = 0.0
@@ -636,7 +734,7 @@ class GuildPlayer:
 
             try:
                 if self.cache.path(track) is None:  # a cached track starts without "Loading…"
-                    await self._set_status(track, loading_text(track))
+                    await self._show_loading(track)
                 source = await self._open(track, vc)
             except YouTubeBlockedError as e:
                 # A direct YouTube link while YouTube is on hold. Tell the channel once per

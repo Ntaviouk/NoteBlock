@@ -584,15 +584,19 @@ class RadioSession:
         player = self.player
         if player.panel is not None:
             player._retire_panel("FINISHED")
+        player.drop_record()
         panel = RadioPanel(player, self)
+        shown = panel.payload()
         message = None
         if reply is not None:
             try:
-                message = await reply.edit(content=None, embed=panel.embed(), view=panel.view)
+                message = await reply.edit(**panel.fields(shown), view=panel.view)
             except discord.HTTPException as e:
                 log.info("Can't edit the status message: %s", e)
         if message is None:
-            message = await player._say(None, embed=panel.embed(), view=panel.view)
+            message = await player._say(
+                shown.content, embed=shown.embed, view=panel.view, suppress=False
+            )
         if message is None or not self.running:
             panel.view.stop()
             panel.stop_updates()

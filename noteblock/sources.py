@@ -520,7 +520,8 @@ class Track:
     duration: int | None = None
     webpage_url: str | None = None
     thumbnail: str | None = None
-    requester: str = ""
+    requester: str = ""  # a mention of the member who asked for it
+    requester_name: str = ""  # their display name (for footers, where a mention doesn't render)
     stream_url: str | None = None
     source_url: str | None = None  # page URL yt-dlp resolved this track to (what it downloads)
     headers: dict[str, str] = field(default_factory=dict)

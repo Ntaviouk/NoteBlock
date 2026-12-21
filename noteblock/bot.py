@@ -30,6 +30,8 @@ from .panel import PlayerControls
 from .player import EMBED_COLOR, GuildPlayer, fmt_duration, loading_text, track_link
 from .radio import LIST_SIZE, RadioBrowser, RadioError
 from .radio_ui import RadioControls
+from .settings import SettingsStore
+from .settings_ui import NEED_PERMISSION, SettingsView, allowed, settings_embed
 
 log = logging.getLogger("noteblock")
 
@@ -48,6 +50,7 @@ class NoteBlock(commands.Bot):
             activity=discord.Activity(type=discord.ActivityType.listening, name="/play"),
         )
         self.players: dict[int, GuildPlayer] = {}
+        self.settings = SettingsStore()  # per-server settings (/settings)
         self.http_session: aiohttp.ClientSession | None = None
         self.radio_browser = RadioBrowser(None)  # gets the shared session in setup_hook
         self.spotify = sources.SpotifyResolver(
@@ -88,6 +91,12 @@ class NoteBlock(commands.Bot):
     async def on_ready(self) -> None:
         log.info("Logged in as %s (%s) on %d servers", self.user, self.user.id, len(self.guilds))
 
+    async def on_message(self, message: discord.Message) -> None:
+        # Only counts messages for the sticky panel; no message content is needed for that.
+        if message.guild is not None and (player := self.players.get(message.guild.id)):
+            player.note_message(message)
+        await super().on_message(message)
+
     async def on_voice_state_update(
         self, member: discord.Member, before: discord.VoiceState, after: discord.VoiceState
     ) -> None:
@@ -114,6 +123,10 @@ class NoteBlock(commands.Bot):
 class Music(commands.Cog):
     def __init__(self, bot: NoteBlock) -> None:
         self.bot = bot
+
+    def _quiet(self, interaction: discord.Interaction) -> bool:
+        """Whether this server wants private answers instead of public chatter."""
+        return self.bot.settings.get(interaction.guild_id).quiet
 
     def _player(self, interaction: discord.Interaction) -> GuildPlayer:
         player = self.bot.players.get(interaction.guild_id)
@@ -148,7 +161,8 @@ class Music(commands.Cog):
             )
             return
 
-        await interaction.response.defer(thinking=True)
+        quiet = self._quiet(interaction)
+        await interaction.response.defer(thinking=True, ephemeral=quiet)
 
         try:
             tracks = await sources.resolve(query, self.bot.spotify, self.bot.http_session)
@@ -177,6 +191,7 @@ class Music(commands.Cog):
         was_idle = player.current is None and player.queue.empty()
         for t in tracks:
             t.requester = member.mention
+            t.requester_name = member.display_name
 
         if tracks.artist:
             artist = discord.utils.escape_markdown(tracks.artist)
@@ -184,6 +199,9 @@ class Music(commands.Cog):
             msg = f"Added {which} **{len(tracks)}** tracks by **{artist}** to the queue."
         elif len(tracks) > 1:
             msg = f"Added **{len(tracks)}** tracks to the queue."
+        elif was_idle and quiet:
+            # The player shows "loading" inside the panel it posts for the track.
+            msg = f"Starting {track_link(tracks[0])}"
         elif was_idle:
             # The player edits this reply into the "Now playing" message once the track starts.
             # Send it before queueing so the player can't pick the track up without it.
@@ -210,8 +228,9 @@ class Music(commands.Cog):
         if player is None or not player.busy:
             await interaction.response.send_message("Nothing is playing right now.", ephemeral=True)
             return
+        quiet = self._quiet(interaction)
         if player.radio_on:
-            await interaction.response.defer()  # another station may take a moment
+            await interaction.response.defer(ephemeral=quiet)  # another station may take a moment
             try:
                 station = await player.radio.next()
             except RadioError as e:
@@ -225,7 +244,9 @@ class Music(commands.Cog):
             return
         skipped = player.skip()
         title = track_link(skipped) if skipped else "track"
-        await interaction.response.send_message(f"Skipped: {title}", suppress_embeds=True)
+        await interaction.response.send_message(
+            f"Skipped: {title}", suppress_embeds=True, ephemeral=quiet
+        )
 
     @app_commands.command(name="pause", description="Pause the current track")
     @app_commands.guild_only()
@@ -237,7 +258,9 @@ class Music(commands.Cog):
         if not await player.pause():
             await interaction.response.send_message("Already paused.", ephemeral=True)
             return
-        await interaction.response.send_message("Paused. Use /resume to continue.")
+        await interaction.response.send_message(
+            "Paused. Use /resume to continue.", ephemeral=self._quiet(interaction)
+        )
 
     @app_commands.command(name="resume", description="Resume the paused track")
     @app_commands.guild_only()
@@ -249,7 +272,7 @@ class Music(commands.Cog):
         if not await player.resume():
             await interaction.response.send_message("Not paused.", ephemeral=True)
             return
-        await interaction.response.send_message("Resumed.")
+        await interaction.response.send_message("Resumed.", ephemeral=self._quiet(interaction))
 
     @app_commands.command(
         name="previous", description="Restart the current track, or go back to the previous one"
@@ -260,7 +283,7 @@ class Music(commands.Cog):
         if player is None or not player.busy:
             await interaction.response.send_message("Nothing is playing right now.", ephemeral=True)
             return
-        await interaction.response.defer()  # going back may need a moment
+        await interaction.response.defer(ephemeral=self._quiet(interaction))  # may need a moment
         if player.radio_on:
             if player.radio.cursor <= 0:
                 await interaction.followup.send("No earlier station.", ephemeral=True)
@@ -309,7 +332,9 @@ class Music(commands.Cog):
             await interaction.response.send_message("The queue is already empty.", ephemeral=True)
             return
         noun = "track" if removed == 1 else "tracks"
-        await interaction.response.send_message(f"Cleared {removed} {noun} from the queue.")
+        await interaction.response.send_message(
+            f"Cleared {removed} {noun} from the queue.", ephemeral=self._quiet(interaction)
+        )
 
     @app_commands.command(name="stop", description="Stop the music, clear the queue and leave")
     @app_commands.guild_only()
@@ -322,7 +347,7 @@ class Music(commands.Cog):
             await player.destroy()
         elif interaction.guild.voice_client:
             await interaction.guild.voice_client.disconnect(force=True)
-        await interaction.response.send_message("Stopped. Bye!")
+        await interaction.response.send_message("Stopped. Bye!", ephemeral=self._quiet(interaction))
 
     # ------------------------------------------------------------------ /radio
 
@@ -374,7 +399,8 @@ class Music(commands.Cog):
             )
             return
 
-        await interaction.response.defer(thinking=True)
+        quiet = self._quiet(interaction)
+        await interaction.response.defer(thinking=True, ephemeral=quiet)
         browser = self.bot.radio_browser
         criteria = {"name": query or "", "tag": genre or "", "country": country or ""}
         criteria = {k: v.strip() for k, v in criteria.items() if v and v.strip()}
@@ -403,13 +429,19 @@ class Music(commands.Cog):
             return
 
         player = self._player(interaction)
-        try:
-            tuning = "Tuning in (offline station cache)..." if browser.offline else "Tuning in..."
-            reply = await interaction.followup.send(tuning, wait=True)
-        except discord.HTTPException as e:
-            log.warning("Couldn't send the tuning message: %s", e)
-            reply = None
+        reply = None
+        if not quiet:  # the message becomes the radio panel
+            try:
+                tuning = (
+                    "Tuning in (offline station cache)..." if browser.offline else "Tuning in..."
+                )
+                reply = await interaction.followup.send(tuning, wait=True)
+            except discord.HTTPException as e:
+                log.warning("Couldn't send the tuning message: %s", e)
         station = await player.get_radio().start(stations, criteria, stations[0], reply)
+        if station is not None and quiet:
+            name = discord.utils.escape_markdown(station.name)
+            await interaction.followup.send(f"Tuned in: {name}", suppress_embeds=True)
         if station is None:
             msg = "No working station found. Try again."
             if reply is None:
@@ -421,6 +453,24 @@ class Music(commands.Cog):
                     await interaction.followup.send(msg)
             if not player.busy and player.queue.empty():
                 await player.destroy()  # nothing to keep the voice connection for
+
+    # ------------------------------------------------------------------ /settings
+
+    @app_commands.command(
+        name="settings", description="Change how NoteBlock looks and behaves on this server"
+    )
+    @app_commands.guild_only()
+    @app_commands.default_permissions(manage_guild=True)
+    async def settings_menu(self, interaction: discord.Interaction) -> None:
+        if not allowed(interaction):
+            await interaction.response.send_message(NEED_PERMISSION, ephemeral=True)
+            return
+        settings = self.bot.settings.get(interaction.guild_id)
+        await interaction.response.send_message(
+            embed=settings_embed(settings),
+            view=SettingsView(self.bot, interaction.guild_id, interaction.user.id),
+            ephemeral=True,
+        )
 
     # ------------------------------------------------------------------ /filter
 
@@ -448,7 +498,7 @@ class Music(commands.Cog):
         if player is None:
             return
         await player.set_filters(player.filters.with_(**changes))
-        await interaction.response.send_message(message)
+        await interaction.response.send_message(message, ephemeral=self._quiet(interaction))
 
     @filter_group.command(name="bassboost", description="Boost the bass (0 turns it off)")
     @app_commands.describe(level="Boost in dB, 0 = off")
@@ -510,7 +560,9 @@ class Music(commands.Cog):
         if player is None:
             return
         await player.set_filters(NO_FILTERS)
-        await interaction.response.send_message("All filters off.")
+        await interaction.response.send_message(
+            "All filters off.", ephemeral=self._quiet(interaction)
+        )
 
     @filter_group.command(name="show", description="Show the active filters")
     async def filter_show(self, interaction: discord.Interaction) -> None:

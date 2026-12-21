@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING
 import discord
 
 from .interactions import SafeErrors, is_expired
-from .panel import PANEL_COLOR, Panel, PanelState, _guard, clean, render_panel
+from .panel import Panel, PanelState, _guard, button_labels, clean
 from .radio import LIST_SIZE, RadioError
 
 if TYPE_CHECKING:
@@ -22,7 +22,6 @@ if TYPE_CHECKING:
 
 log = logging.getLogger(__name__)
 
-PAUSE_LABEL, RESUME_LABEL = "||", ">"
 OFF_MESSAGE = "Radio is off."
 NO_STATIONS = "No stations found."
 TAG_COUNT = 4  # tags shown on the panel
@@ -62,14 +61,15 @@ class RadioPanel(Panel):
     kind = "radio"
 
     def __init__(self, player, session: RadioSession) -> None:
-        super().__init__(player, None, "A", RadioControls())
-        self.session = session
-        self._frozen = 0.0
+        self.session = session  # first: Panel.__init__ draws the buttons from the state
         self._snapshot: tuple[Station | None, str] | None = None  # shown once no longer live
-        self._show_view(self.state())
+        super().__init__(player, None, "A", RadioControls())
 
     def is_current(self) -> bool:
         return self.session.running
+
+    def _new_view(self) -> discord.ui.View:
+        return RadioControls()
 
     def state(self, status: str | None = None, *, final: bool = False) -> PanelState:
         session = self.session
@@ -81,10 +81,8 @@ class RadioPanel(Panel):
             station, hist = self._snapshot
         if status is None:
             status = "PAUSED" if paused else "PLAYING"
-        fields: tuple[tuple[str, str], ...] = ()
-        if station is not None and station.tags:
-            fields = (("TAGS", ", ".join(station.tags[:TAG_COUNT])),)
         place = station.countrycode or station.country if station else ""
+        homepage = station.homepage if station else ""
         return PanelState(
             title=station.name if station else "Tuning in...",
             subtitle=" | ".join(x for x in (place, station.format if station else "") if x),
@@ -93,27 +91,23 @@ class RadioPanel(Panel):
             status=status,
             show_next=False,
             filter_text=getattr(self.player, "filter_label", None),
-            status_note=f"HIST  {hist}" + ("  OFFLINE" if session.offline else ""),
-            fields=fields,
             kind="radio",
             paused=paused,
             final=final,
+            url=homepage if homepage.lower().startswith(("http://", "https://")) else None,
+            tags=", ".join(station.tags[:TAG_COUNT]) if station and station.tags else "",
+            hist=hist,
+            offline=session.offline,
         )
-
-    def embed(self, state: PanelState | None = None) -> discord.Embed:
-        embed = discord.Embed(color=PANEL_COLOR)
-        embed.description = render_panel(state or self.state())
-        station = self.session.current if self._snapshot is None else self._snapshot[0]
-        if station is not None:
-            embed.title = clean(station.name)[:256] or None
-            if embed.title and station.homepage.lower().startswith(("http://", "https://")):
-                embed.url = station.homepage
-        embed.set_footer(text="Stations by radio-browser.info")
-        return embed
 
     def _show_view(self, state: PanelState) -> None:
         station = self.session.current
-        self.view.show(paused=state.paused, stations=self.session.stations, current=station)
+        self.view.show(
+            paused=state.paused,
+            stations=self.session.stations,
+            current=station,
+            labels=self.settings.labels,
+        )
 
     def _key_of(self, state: PanelState) -> tuple:
         stations = tuple(s.uuid for s in self.session.stations)
@@ -201,8 +195,11 @@ class RadioControls(SafeErrors, discord.ui.View):
         paused: bool,
         stations: list[Station] | None = None,
         current: Station | None = None,
+        labels: str = "text",
     ) -> None:
-        self.pause.label = RESUME_LABEL if paused else PAUSE_LABEL
+        prev, pause, nxt, stop = button_labels(labels, "radio", paused=paused)
+        self.previous.label, self.pause.label = prev, pause
+        self.skip.label, self.stop_button.label = nxt, stop
         self.pick.options = station_options(stations or [], current)
         self.pick.placeholder = f"Pick a station ({len(stations or [])})"
 
@@ -217,7 +214,7 @@ class RadioControls(SafeErrors, discord.ui.View):
                 await _reply(interaction, "Couldn't play that station.")
 
     @discord.ui.button(
-        label=PAUSE_LABEL, custom_id="nb:radio:pause", style=discord.ButtonStyle.secondary, row=0
+        label="||", custom_id="nb:radio:pause", style=discord.ButtonStyle.secondary, row=0
     )
     async def pause(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         if player := await _guard(interaction, radio=True):
