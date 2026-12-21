@@ -313,8 +313,8 @@ class GuildPlayer:
         self._filter_task: asyncio.Task | None = None
         self._panels_shown = 0
         self._panel_tasks: set[asyncio.Task] = set()  # panels being turned into static records
-        # The last panel that became a static record and the task editing it: with the `quiet`
-        # setting the next panel replaces it instead of piling up below it.
+        # The last panel that became a static record and the task editing it: with the `sticky`
+        # or `quiet` setting the next panel replaces it instead of piling up below it.
         self._record: tuple[Panel, asyncio.Task] | None = None
         self._sticky_at = float("-inf")  # when the panel was last moved to the bottom
         self._refresh_task: asyncio.Task | None = None
@@ -557,9 +557,10 @@ class GuildPlayer:
         self._record = (panel, task)
 
     def drop_record(self) -> None:
-        """With the `quiet` setting: delete the last static panel record, a new panel follows."""
+        """With `sticky` or `quiet`: delete the last static panel record, a new panel follows."""
         record, self._record = self._record, None
-        if record is None or not self.settings.quiet:
+        settings = self.settings
+        if record is None or not (settings.sticky or settings.quiet):
             return
         panel, task = record
         message = panel.message
