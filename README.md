@@ -15,6 +15,7 @@
 - [Features](#features)
 - [Commands](#commands)
   - [The Now playing panel](#the-now-playing-panel)
+  - [Settings](#settings)
   - [Audio filters](#audio-filters)
   - [Radio](#radio)
 - [Supported sources](#supported-sources)
@@ -68,32 +69,64 @@
 | `/stop` | Stops playback, clears the queue and leaves the channel. |
 | `/filter ...` | Audio filters, applied live. See [Audio filters](#audio-filters). |
 | `/radio [query] [country] [genre]` | Plays an internet radio station. See [Radio](#radio). |
+| `/settings` | Panel style, button labels, quiet mode and sticky panel of this server (Manage Server permission). See [Settings](#settings). |
 
 ### The Now playing panel
 
-When a track starts, the bot posts a panel drawn in ASCII like the faceplate of an old hi-fi deck: title, artist, a progress bar with elapsed and total time (`[ LIVE ]` and `--:--` when the length is unknown), the status (PLAYING, PAUSED), the queue length and the next track. The track's title above it is a link; the requester and the thumbnail are shown next to it. While a track plays the panel is edited every 10 seconds, and immediately on pause, resume, previous and seek.
+When a track starts, the bot posts one panel message: title (a link), artist, a progress bar with elapsed and total time (`LIVE` and the elapsed time when the length is unknown), the status (PAUSED, LOADING), the queue length and the next track. While a track plays the panel is edited every 10 seconds, and immediately on pause, resume, previous, seek and when tracks are added. All the bot's own text is plain ASCII, no emoji.
+
+A server picks one of four looks with [`/settings`](#settings); `compact` is the default.
+
+`compact` is a small embed with a thumbnail and a "requested by" footer:
 
 ```text
-+------------------------------------------+
-|  N O T E B L O C K           [ SIDE A ]  |
-|==========================================|
-|                                          |
-|  > NEVER GONNA GIVE YOU UP               |
-|    Rick Astley                           |
-|                                          |
-|  [##############>.....................]  |
-|  01:23                            03:33  |
-|                                          |
-|  STATUS  PLAYING   QUEUE  3              |
-|  NEXT    a-ha - Take On Me               |
-+------------------------------------------+
+Never Gonna Give You Up           (linked title)
+Rick Astley
+`01:23  [=======>------------]  03:33`
+next: a-ha - Take On Me  |  queue 3  |  bass+5      (small text)
 ```
 
-Long titles are shortened with `...`. Lines with East Asian or other wide characters are drawn without the right border, because their width can't be relied on in a monospace font.
+`minimal` is two lines of plain text, no embed:
 
-The buttons under the panel are `|<<` (previous), `||` (pause; it turns into `>` to resume), `>>|` (next) and `[]` (stop). Only members who are in the bot's voice channel can use them; everyone else gets a private hint. Only the latest panel of a server has buttons: when a new panel appears, the track ends, or the bot stops or leaves, the previous panel is edited into a static record (STOPPED or FINISHED) without buttons. The buttons keep working after a bot restart as long as the message still has them: a press on a panel with nothing playing answers "Nothing is playing." and removes the buttons. A paused track is never disconnected for idleness.
+```text
+> Never Gonna Give You Up - Rick Astley
+`01:23 / 03:33   =====>-------   queue 3`
+```
 
-All commands are guild-only (they are not available in DMs). The bot's reply messages are written in English; they are string literals in `noteblock/bot.py`, `noteblock/panel.py`, `noteblock/player.py` and `noteblock/sources.py`.
+`retro` is the cassette faceplate, narrow enough not to wrap on a phone:
+
+```text
++------------------------------+
+|  NOTEBLOCK       [ SIDE A ]  |
+|==============================|
+|  > NEVER GONNA GIVE YOU UP   |
+|    Rick Astley               |
+|  [#########>..............]  |
+|  01:23                03:33  |
+|  PLAY  q:3  next: a-ha -...  |
++------------------------------+
+```
+
+`card` is a classic embed: an author line "Now playing", the linked title, the artist, the progress line, and the fields Queue, Next and Requested by next to the thumbnail.
+
+Long titles are shortened with `...`. Retro lines with East Asian or other wide characters are drawn without the right border, because their width can't be relied on in a monospace font. The radio panel has the same four looks (station, country and codec, tags, `LIVE` time, `HIST 3/10`, `OFFLINE`).
+
+The buttons under the panel are labelled `|<< Prev`, `|| Pause` (it turns into `> Play`), `>>| Next` and `[] Stop` (`<< Prev` and `>> Next` for radio), or just `|<<`, `||`, `>>|` and `[]` with the `symbols` setting. Only members who are in the bot's voice channel can use them; everyone else gets a private hint. Only the latest panel of a server has buttons: when a new panel appears, the track ends, or the bot stops or leaves, the previous panel is edited into a static record (STOPPED or FINISHED) without buttons. The buttons keep working after a bot restart as long as the message still has them: a press on a panel with nothing playing answers "Nothing is playing." and removes the buttons. A paused track is never disconnected for idleness.
+
+All commands are guild-only (they are not available in DMs). The bot's reply messages are written in English; they are string literals in `noteblock/bot.py`, `noteblock/panel.py`, `noteblock/styles.py`, `noteblock/player.py` and `noteblock/sources.py`.
+
+### Settings
+
+`/settings` (members with the Manage Server permission; others get a private notice) opens a private menu with one dropdown per setting. A change is saved and applied at once: the live panel is redrawn in the new style.
+
+| Setting | Values | Meaning |
+|---|---|---|
+| Panel style | `compact` (default), `minimal`, `retro`, `card` | How the Now playing panel looks, see above. |
+| Button labels | `text` (default), `symbols` | `\|<< Prev  \|\| Pause  >>\| Next  [] Stop` or `\|<<  \|\|  >>\|  []`. |
+| Quiet mode | `on` (default), `off` | On: `/play` and `/radio` answer only the person who used them ("Queued: ... (position 2)", "Added 12 tracks", "Starting ..."), "loading" is shown inside the panel (status LOADING) and the panel of a finished track is replaced by the next one, so the channel only has the single panel. `/pause`, `/resume`, `/skip`, `/previous`, `/clear`, `/stop` and `/filter` confirmations become private too. Problems that concern everybody (YouTube blocked, a station is down, a track is skipped) are still posted, briefly. Off: public "Loading ...", "Queued ..." and "Added ..." messages. |
+| Sticky panel | `on` (default), `off` | On: when five or more messages were posted below the panel, the bot posts it again at the bottom of the channel and deletes the old message (at most once per 15 seconds). It needs no extra Discord permission, and no privileged intent: the bot only counts messages, it never reads them. |
+
+Settings are stored per server in `settings.json` inside the data directory (`NOTEBLOCK_DATA_DIR`, default `~/.local/share/noteblock`; on the phone `/root` is persistent inside proot) and survive restarts. A missing or damaged file means the defaults.
 
 ### Audio filters
 
@@ -112,7 +145,7 @@ All commands are guild-only (they are not available in DMs). The bot's reply mes
 
 Notes:
 
-- A change takes effect within about a second: the track continues from the same point. Commands sent in quick succession are applied together. The Now playing panel shows a `FILTER` line while something is active.
+- A change takes effect within about a second: the track continues from the same point. Commands sent in quick succession are applied together. The Now playing panel shows the active filters while something is active.
 - The progress bar and the track length stay in the track's own time, even with nightcore, vaporwave or speed.
 - With a filter on, the audio is re-encoded to Opus at the voice channel's bitrate instead of being passed through, which uses some CPU (about a fifth of one core on a phone). Boosts go through a limiter so they don't clip.
 - Filters last until `/filter reset`, `/stop` or until the bot leaves the channel.
@@ -131,29 +164,26 @@ Notes:
 Without options the bot plays a random station from the 500 most voted ones. With options it plays the most popular match and offers the other matches in a dropdown. Stations come from [Radio Browser](https://www.radio-browser.info), a free community directory (no API key; the bot identifies itself with a `NoteBlock/1.0` User-Agent, picks a mirror at random and reports each started station as a listen, as the API asks). Only stations whose last check succeeded are used. MP3, AAC, Ogg and HLS streams all work, because FFmpeg decodes them and the bot encodes the audio to Opus at the voice channel's bitrate.
 
 ```text
-+------------------------------------------+
-|  N O T E B L O C K        [ R A D I O ]  |
-|==========================================|
-|                                          |
-|  > RADIO ROKS                            |
-|    UA | MP3 128k                         |
-|                                          |
-|  [ LIVE ]===============*==============  |
-|  12:34                            --:--  |
-|                                          |
-|  STATUS  PLAYING   HIST  3/10            |
-|  TAGS    rock, pop                       |
-+------------------------------------------+
++------------------------------+
+|  NOTEBLOCK        [ RADIO ]  |
+|==============================|
+|  > RADIO ROKS                |
+|    UA | MP3 128k             |
+|  [ LIVE ]===*==============  |
+|  12:34                --:--  |
+|  PLAY  HIST 3/10             |
+|  TAGS rock, pop              |
++------------------------------+
 ```
 
-The radio panel shows the station, its country and stream format, its first tags, the time since you tuned in (`LIVE`), the status, the `FILTER` line when a filter is on, and the position in the station history (`HIST 3/10`). The buttons work like the music panel's, for members in the bot's voice channel only:
+The radio panel (shown here in the `retro` style) has the station, its country and stream format, its first tags, the time since you tuned in (`LIVE`), the status, the filter when one is on, and the position in the station history (`HIST 3/10`). The buttons work like the music panel's, for members in the bot's voice channel only:
 
 | Control | Action |
 |---|---|
-| `<<` | The previous station of the history (the last 10 stations are remembered). |
-| `\|\|` / `>` | Pause or resume. |
-| `>>` | Forward in the history if you went back, otherwise a new random station (from your last search, if you made one). |
-| `[]` | Stops the radio and leaves the channel. |
+| `<< Prev` | The previous station of the history (the last 10 stations are remembered). |
+| `\|\| Pause` / `> Play` | Pause or resume. |
+| `>> Next` | Forward in the history if you went back, otherwise a new random station (from your last search, if you made one). |
+| `[] Stop` | Stops the radio and leaves the channel. |
 | Dropdown | Up to 25 stations of the current list; picking one plays it. |
 | `Search` | Opens a form (name, genre, country) and replaces the dropdown's list with the results. Nothing changes in the audio; you pick a station from the list. |
 | `Shuffle list` | Loads a new random list into the dropdown. |
@@ -204,7 +234,10 @@ Limits and behavior:
 │   ├── __main__.py           # Entry point (python -m noteblock)
 │   ├── bot.py                # Bot class, slash commands, voice state handling
 │   ├── filters.py            # Audio filters: settings and the FFmpeg filter chain
-│   ├── panel.py              # Now playing panel: ASCII faceplate rendering, live updates, buttons
+│   ├── panel.py              # Now playing panel: live updates, sticky re-send, buttons
+│   ├── settings.py           # Per-server settings and their JSON file
+│   ├── settings_ui.py        # The /settings menu
+│   ├── styles.py             # Panel styles: compact, minimal, retro, card
 │   ├── player.py             # Per-server queue and playback loop, idle timeout
 │   ├── radio.py              # Internet radio: Radio Browser client, stream source, radio session
 │   ├── radio_ui.py           # Radio panel: dropdown, search form, buttons
@@ -287,6 +320,7 @@ The bot reads its configuration from environment variables. For local runs they 
 | `UPDATE_INTERVAL` | No | Phone hosting only: seconds between checks of the `production` branch (default 60, minimum 10). |
 | `POT_PROVIDER_URL` | No | Base URL of the PO token provider. Set to `http://127.0.0.1:4416` in the Docker image, where the provider is started automatically; empty (the default when running locally) means yt-dlp's own defaults. See [YouTube PO tokens](#youtube-po-tokens). |
 | `YTDLP_PLAYER_CLIENTS` | No | Comma-separated YouTube player clients (`default` = yt-dlp's own choice for the session). With `POT_PROVIDER_URL` set the default is `default,mweb`. Without a provider and without cookies the default is `visionos`, which skips yt-dlp's JavaScript challenge and halves lookup time (on failure the lookup is retried with yt-dlp's defaults); set `default` to turn that off. |
+| `NOTEBLOCK_DATA_DIR` | No | Where the per-server settings (`settings.json`) are kept (default `~/.local/share/noteblock`). |
 | `AUDIO_CACHE_MB` | No | Disk space for the per-server audio cache (default 200, `0` turns it off). The previous, current and next track are kept as files in the temp directory so `/skip` and going back start instantly; the files are deleted when the bot leaves the channel and at startup. |
 
 Global slash command sync can take up to an hour. If `DEV_GUILD_ID` is set, commands are synced to that server immediately. This is convenient during development, but the commands are then registered only on that server. Leave the variable empty in production.
