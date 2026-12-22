@@ -26,6 +26,9 @@ from .ttlcache import TTLCache
 log = logging.getLogger(__name__)
 
 SEARCH_LIMIT = 5  # results looked at per search
+SUGGEST_LIMIT = 8  # songs offered while a /play query is typed
+SUGGEST_TIMEOUT = 2.4  # Discord wants an autocomplete answer within 3 s
+SUGGEST_TTL = 10 * 60
 SEARCH_TIMEOUT = 6.0  # seconds before giving up on one search (yt-dlp's search takes over)
 DURATION_TOLERANCE = 10  # seconds either way from the duration the metadata claims
 MIN_SCORE = 0.65
@@ -171,6 +174,10 @@ def agrees(match: Match, artists: str, name: str, duration: int | None) -> bool:
 
 _client = None
 _client_lock = threading.Lock()  # creating the client, and one search at a time
+# The /play autocomplete has a client of its own: a search for suggestions never makes the
+# search for a track that is about to play wait for the lock.
+_suggest_client = None
+_suggest_lock = threading.Lock()
 _failures = 0
 _paused_until = 0.0
 _MATCHES: TTLCache[Match | None] = TTLCache(1024)
@@ -183,21 +190,33 @@ def enabled() -> bool:
     return time.monotonic() >= _paused_until
 
 
+def _new_client(timeout: float):
+    import functools
+
+    import requests
+    from ytmusicapi import YTMusic
+
+    # its own session: the default one waits up to 30 s, a stuck request would hold the
+    # lock (and every later search) that long
+    session = requests.Session()
+    session.request = functools.partial(session.request, timeout=timeout)
+    return YTMusic(requests_session=session)
+
+
 def _search_blocking(query: str) -> list[dict]:
     global _client
     with _client_lock:
         if _client is None:
-            import functools
-
-            import requests
-            from ytmusicapi import YTMusic
-
-            # its own session: the default one waits up to 30 s, a stuck request would hold the
-            # lock (and every later search) that long
-            session = requests.Session()
-            session.request = functools.partial(session.request, timeout=SEARCH_TIMEOUT - 1)
-            _client = YTMusic(requests_session=session)
+            _client = _new_client(SEARCH_TIMEOUT - 1)
         return _client.search(query, filter="songs", limit=SEARCH_LIMIT) or []
+
+
+def _suggest_blocking(query: str, limit: int) -> list[dict]:
+    global _suggest_client
+    with _suggest_lock:
+        if _suggest_client is None:
+            _suggest_client = _new_client(SUGGEST_TIMEOUT - 0.3)
+        return _suggest_client.search(query, filter="songs", limit=limit) or []
 
 
 async def _search(query: str) -> list[dict] | None:
@@ -247,3 +266,82 @@ async def find_text(text: str) -> Match | None:
     if match is not None:
         _MATCHES.put(key, match, MATCH_TTL)
     return match
+
+
+@dataclass(frozen=True)
+class Suggestion:
+    """A song offered by the /play autocomplete."""
+
+    video_id: str
+    title: str
+    artists: str
+    duration: int | None
+
+    @property
+    def token(self) -> str:
+        """What /play receives when this is chosen (see ``sources.expand_token``)."""
+        return f"ytm:{self.video_id}"
+
+    @property
+    def label(self) -> str:
+        """``Artist - Title (m:ss)``, at most 100 characters (Discord's limit for a choice)."""
+        length = ""
+        if self.duration:
+            minutes, seconds = divmod(self.duration, 60)
+            length = f" ({minutes}:{seconds:02})"
+        text = " - ".join(p for p in (self.artists, self.title) if p) or self.video_id
+        if len(text) + len(length) > 100:
+            text = text[: 100 - len(length) - 3].rstrip() + "..."
+        return text + length
+
+
+def suggestions_from(results: Iterable[dict], limit: int = SUGGEST_LIMIT) -> list[Suggestion]:
+    found: list[Suggestion] = []
+    seen: set[str] = set()
+    for result in results:
+        if not isinstance(result, dict):
+            continue
+        video_id = str(result.get("videoId") or "")
+        title = str(result.get("title") or "").strip()
+        if not re.fullmatch(r"[\w-]{11}", video_id) or not title or video_id in seen:
+            continue
+        seen.add(video_id)
+        duration = result.get("duration_seconds")
+        found.append(
+            Suggestion(
+                video_id,
+                title,
+                ", ".join(_artist_names(result)),
+                duration if isinstance(duration, int) and duration > 0 else None,
+            )
+        )
+        if len(found) >= limit:
+            break
+    return found
+
+
+_SUGGESTIONS: TTLCache[list[Suggestion]] = TTLCache(256)
+
+
+def cached_suggestions(text: str) -> list[Suggestion] | None:
+    return _SUGGESTIONS.get(" ".join(text.casefold().split()))
+
+
+async def suggest(text: str, limit: int = SUGGEST_LIMIT) -> list[Suggestion] | None:
+    """Songs for the text typed so far (YouTube Music "songs"), None if the search failed or
+    took too long. Remembered per text; failures don't count towards pausing the track lookup."""
+    if not enabled():
+        return None
+    key = " ".join(text.casefold().split())
+    if (hit := _SUGGESTIONS.get(key)) is not None:
+        return hit
+    try:
+        results = await asyncio.wait_for(
+            asyncio.to_thread(_suggest_blocking, text, limit), timeout=SUGGEST_TIMEOUT
+        )
+    except Exception as e:  # network, parsing, timeout: the autocomplete just offers the text
+        log.info("YouTube Music suggestions failed for %r (%s: %s)", text, type(e).__name__, e)
+        return None
+    found = suggestions_from(results, limit)
+    _SUGGESTIONS.put(key, found, SUGGEST_TTL)
+    return found

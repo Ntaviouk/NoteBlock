@@ -17,7 +17,8 @@ from discord import app_commands
 from discord.ext import commands
 from dotenv import load_dotenv
 
-from . import cache, sources
+from . import audiostore, cache, sources
+from .autocomplete import PlayAutocomplete
 from .filters import (
     BASS_RANGE,
     NIGHTCORE_RANGE,
@@ -68,6 +69,7 @@ class NoteBlock(commands.Bot):
         self._prewarm: asyncio.Task | None = None
         self.voice_failures: list[float] = []  # monotonic times of failed voice connects
         self.http_session: aiohttp.ClientSession | None = None
+        self.autocomplete = PlayAutocomplete(self)  # /play suggestions, see autocomplete.py
         self.radio_browser = RadioBrowser(None)  # gets the shared session in setup_hook
         self.spotify = sources.SpotifyResolver(
             os.getenv("SPOTIFY_CLIENT_ID"), os.getenv("SPOTIFY_CLIENT_SECRET")
@@ -147,6 +149,7 @@ class NoteBlock(commands.Bot):
             await player.destroy()
 
     async def close(self) -> None:
+        self.autocomplete.stop()
         for player in list(self.players.values()):
             await player.destroy()
         try:  # the finished panels of this run: same rule as at startup
@@ -179,6 +182,7 @@ class Music(commands.Cog):
     @app_commands.describe(query="YouTube, SoundCloud or Spotify link (or a song name)")
     @app_commands.guild_only()
     async def play(self, interaction: discord.Interaction, query: str) -> None:
+        query = sources.expand_token(query.strip())  # a suggestion of the autocomplete
         member = interaction.user
         if not isinstance(member, discord.Member) or not member.voice or not member.voice.channel:
             await interaction.response.send_message("Join a voice channel first.", ephemeral=True)
@@ -193,7 +197,11 @@ class Music(commands.Cog):
             )
             return
 
-        if sources.youtube_blocked() and sources.is_youtube_link(query):
+        if (
+            sources.youtube_blocked()
+            and sources.is_youtube_link(query)
+            and not sources.is_stored_link(query)
+        ):
             await interaction.response.send_message(
                 f"{sources.YOUTUBE_BLOCKED_MESSAGE}", ephemeral=True
             )
@@ -262,6 +270,12 @@ class Music(commands.Cog):
         if msg:
             await interaction.followup.send(msg, suppress_embeds=True)
 
+    @play.autocomplete("query")
+    async def play_autocomplete(
+        self, interaction: discord.Interaction, current: str
+    ) -> list[app_commands.Choice[str]]:
+        return await self.bot.autocomplete.choices(interaction.user.id, current)
+
     def _warm_ffmpeg(
         self, interaction: discord.Interaction, channel: discord.VoiceChannel, query: str
     ) -> WarmFFmpeg | None:
@@ -286,7 +300,7 @@ class Music(commands.Cog):
         background) so that it is done, or well on its way, when the voice connection is up."""
         tracks = await sources.resolve(query, self.bot.spotify, self.bot.http_session)
         head = tracks[0]
-        if not head.fresh:
+        if head.needs_lookup:  # (a stored track plays from its file)
             task = asyncio.ensure_future(head.resolve())
             task.add_done_callback(lambda t: t.cancelled() or t.exception())  # retrieved
         return tracks
@@ -667,7 +681,8 @@ def main() -> None:
     token = os.getenv("DISCORD_TOKEN")
     if not token:
         raise SystemExit("DISCORD_TOKEN is not set (see .env.example)")
-    cache.wipe_all()  # audio files an earlier run left behind
+    cache.wipe_all()  # temp audio files an earlier run left behind (the stored audio stays)
+    audiostore.STORE.sweep()
     sources.load_cookies()  # logs whether YouTube cookies were found
     sources.check_pot_provider()  # logs whether the PO token provider answers
     cap_reconnect_backoff()
