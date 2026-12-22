@@ -25,8 +25,12 @@ PANEL_COLOR = 0x1E1F22  # dark
 INNER = 30  # retro: characters between the left and the right border
 MARGIN = 2  # retro: blank columns inside the border on both sides
 RETRO_BAR = INNER - 2 * MARGIN - 2  # retro: bar cells between its brackets
-COMPACT_BAR = 20  # compact / card: bar cells between its brackets
-MINIMAL_BAR = 13  # minimal: bar cells
+# compact / card: bar cells between its brackets; "01:23  [<28>]  03:33" is 44 columns
+COMPACT_BAR = 28
+MINIMAL_BAR = 20  # minimal: bar cells
+# head-cell sub-steps (3 per cell, so a bar moves 3x as often as it has cells), weakest first
+LINE_STEPS = ".:>"  # compact / minimal / card: =====.-----  =====:-----  =====>-----
+RETRO_STEPS = "-=>"  # retro: [####-.....]  [####=.....]  [####>.....]
 RADIO_FOOTER = "Stations by radio-browser.info"
 
 # status shown in the retro status row
@@ -91,26 +95,36 @@ def clock(seconds: float) -> str:
     return f"{h}:{m:02}:{s:02}" if h else f"{m:02}:{s:02}"
 
 
+def _bar(position: float, duration: int, cells: int, full: str, empty: str, steps: str) -> str:
+    """A ``cells``-wide bar. Every cell has ``len(steps)`` sub-steps: the head cell shows the
+    current one, so the bar moves ``cells * len(steps)`` times over the track, not ``cells``."""
+    n = len(steps)
+    units = int(min(max(position / duration, 0.0), 1.0) * cells * n)
+    if units >= cells * n:
+        return full * cells
+    done, sub = divmod(units, n)
+    return full * done + steps[sub] + empty * (cells - done - 1)
+
+
 def progress_bar(position: float, duration: int | None, cells: int = RETRO_BAR) -> str:
-    """``[####>.....]`` for a known duration, ``[ LIVE ]==*====`` for an unknown one."""
+    """Retro bar: ``[####=.....]`` for a known duration, ``[ LIVE ]==*====`` for an unknown one.
+
+    Fill ``#``, empty ``.``; the head cell grows ``-`` then ``=`` then ``>`` before it turns ``#``.
+    """
     if not duration:
         label = "[ LIVE ]"
         run = cells + 2 - len(label)
         at = int(position // 10) % run  # the marker creeps along while the stream plays
         return label + "=" * at + "*" + "=" * (run - at - 1)
-    frac = min(max(position / duration, 0.0), 1.0)
-    done = int(frac * cells)
-    if done >= cells:
-        return "[" + "#" * cells + "]"
-    return "[" + "#" * done + ">" + "." * (cells - done - 1) + "]"
+    return "[" + _bar(position, duration, cells, "#", ".", RETRO_STEPS) + "]"
 
 
 def line_bar(position: float, duration: int, cells: int) -> str:
-    """``=====>-----`` (``cells`` characters) for the compact and minimal styles."""
-    done = int(min(max(position / duration, 0.0), 1.0) * cells)
-    if done >= cells:
-        return "=" * cells
-    return "=" * done + ">" + "-" * (cells - done - 1)
+    """``=====:-----`` (``cells`` characters) for the compact and minimal styles.
+
+    Fill ``=``, empty ``-``; the head cell grows ``.`` then ``:`` then ``>`` before it turns ``=``.
+    """
+    return _bar(position, duration, cells, "=", "-", LINE_STEPS)
 
 
 def split_title(title: str, webpage_url: str | None, source: str = "") -> tuple[str, str]:
