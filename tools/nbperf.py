@@ -7,6 +7,7 @@ per-stage timings. Nothing is sent to Discord. Example::
     python tools/nbperf.py yt_url yt_query spotify_track --warmup
 
 Scenarios: yt_url, yt_query, spotify_track, spotify_query, spotify_playlist, skip, skip_cold,
+natural (a track ends by itself), seek, soak (40 s of playback: underruns, RAM), previous_back,
 previous, filter, radio, search_quality. ``--warmup`` plays a throwaway track first (a long-running
 service has warm yt-dlp / JS state). Environment: ``NBPERF_ENV`` = a .env file with the Spotify
 credentials, ``NBPERF_CONNECT`` = simulated voice connect seconds (default 1.0).
@@ -75,6 +76,8 @@ class FakeVoiceClient(discord.VoiceClient):
         self.switch_at = 0.0
         self._armed_src = None
         self.packets = 0
+        self.stalls: list[float] = []  # seconds a read() took when it was more than 20 ms
+        self.ended_at = 0.0  # when the source ran out of packets (natural end of a track)
 
     @property
     def guild(self):
@@ -124,10 +127,15 @@ class FakeVoiceClient(discord.VoiceClient):
                     self._resume.wait(0.1)
                     start, n = time.perf_counter(), 0
                     continue
+                began = time.perf_counter()
                 data = self._src.read()
+                took = time.perf_counter() - began
                 if not data:
+                    self.ended_at = time.perf_counter()
                     break
                 self.packets += 1
+                if took > 0.02 and n > 0:
+                    self.stalls.append(round(took, 3))
                 if not self.switched.is_set() and self._src is not self._armed_src:
                     self.switch_at = time.perf_counter()
                     self.switched.set()
@@ -189,6 +197,33 @@ class FakeChannel:
         m = FakeMessage(self)
         m.id = message_id
         return m
+
+
+def tree_rss_mb() -> dict[str, float]:
+    """Resident memory (MB) of this process and of the processes it started (FFmpeg)."""
+    me = os.getpid()
+    rss: dict[int, int] = {}
+    parent: dict[int, int] = {}
+    names: dict[int, str] = {}
+    for entry in os.listdir("/proc"):
+        if not entry.isdigit():
+            continue
+        try:
+            with open(f"/proc/{entry}/status") as f:
+                fields = dict(line.split(":", 1) for line in f if ":" in line)
+            pid = int(entry)
+            rss[pid] = int(fields.get("VmRSS", "0 kB").split()[0])
+            parent[pid] = int(fields["PPid"].strip())
+            names[pid] = fields["Name"].strip()
+        except (OSError, KeyError, ValueError):
+            continue
+    kids = [p for p, pp in parent.items() if pp == me]
+    ffmpeg = [p for p in kids if names[p].startswith("ffmpeg")]
+    return {
+        "python_mb": round(rss.get(me, 0) / 1024, 1),
+        "ffmpeg_procs": len(ffmpeg),
+        "ffmpeg_mb": round(sum(rss[p] for p in ffmpeg) / 1024, 1),
+    }
 
 
 class LagMonitor:
@@ -380,6 +415,36 @@ async def run_scenario(rig: Rig, name: str) -> dict:
         player.skip()
         first = await rig.wait_first()
         out.update(skip_to_audio_s=round(first - t0, 2))
+    elif name == "natural":  # the next track is cached; the current one ends by itself
+        player = rig.make_player()
+        await rig.play(YT_URL)
+        await rig.play(YT_URL2)
+        await asyncio.sleep(14)  # the next track gets cached and armed
+        track = player.current
+        out["next_cached"] = bool(player.upcoming and player.cache.path(player.upcoming[0]))
+        out["armed"] = player._armed is not None
+        rig.vc.arm()
+        await player.restart_current(max((track.duration or 60) - 4, 0))  # near the end
+        rig.vc.arm()
+        rig.vc.ended_at = 0.0
+        first = await rig.wait_first()
+        out.update(natural_gap_s=round(first - rig.vc.ended_at, 3) if rig.vc.ended_at else None)
+    elif name == "soak":  # 40 s of a streamed track plus a queued one: underruns, loop lag, RAM
+        await rig.play(YT_URL)
+        await rig.play(YT_URL2)
+        await asyncio.sleep(40)
+        out["position_s"] = round(rig.player.position, 1)
+        out["packets"] = rig.vc.packets
+    elif name == "seek":  # a seek inside a cached track
+        player = rig.make_player()
+        await rig.play(YT_URL)
+        await asyncio.sleep(10)  # the file is cached by now
+        out["cached"] = bool(player.cache.path(player.current))
+        rig.vc.arm()
+        t0 = time.perf_counter()
+        ok = await player.restart_current(90)
+        first = await rig.wait_first()
+        out.update(seek_ok=ok, seek_to_audio_s=round(first - t0, 3))
     elif name == "previous":  # restart of the current track (played > 5 s)
         player = rig.make_player()
         await rig.play(YT_URL)
@@ -433,6 +498,8 @@ async def run_scenario(rig: Rig, name: str) -> dict:
     out["start_logs"] = stage_lines(rig, mark)
     out["other_logs"] = [ln[:200] for ln in rig.logs.lines[mark:] if ln not in out["start_logs"]]
     out["lag"] = rig.lag.summary()
+    out["rss"] = tree_rss_mb()
+    out["stalls"] = f"{len(rig.vc.stalls)} reads > 20 ms {rig.vc.stalls[:6]}"
     sources._LOOKUPS.clear()
     return out
 
@@ -483,6 +550,8 @@ def main() -> None:
 
         load_dotenv(env)
     sys.stdout.reconfigure(line_buffering=True)
+    if os.getenv("NBPERF_SWITCH"):  # experiment: GIL switch interval in seconds
+        sys.setswitchinterval(float(os.environ["NBPERF_SWITCH"]))
     asyncio.run(amain(args), debug=args.debug)
 
 

@@ -243,6 +243,7 @@ Limits and behavior:
 │   ├── radio.py              # Internet radio: Radio Browser client, stream source, radio session
 │   ├── radio_ui.py           # Radio panel: dropdown, search form, buttons
 │   ├── sources.py            # Query resolution: yt-dlp, Spotify, text search
+│   ├── webm.py               # WebM/Opus demuxer: YouTube audio is played without starting FFmpeg
 │   └── ytmusic.py            # YouTube Music search: the right video for a song (ytmusicapi)
 ├── tools/                    # Profiling on the host: nbperf.py (start-up timings), nbsearch.py (song matching)
 ├── .github/workflows/
