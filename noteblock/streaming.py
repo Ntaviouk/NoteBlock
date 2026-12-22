@@ -37,6 +37,7 @@ REFUSED_BUDGET = 1.5  # seconds after the first refusal in which those retries m
 OPEN_TIMEOUT = 15.0  # seconds open() waits for the first response
 MAX_REDIRECTS = 3
 MAX_START_WAIT = 120.0  # never wait longer than this for "available_at"
+HEDGE_AFTER = 0.4  # seconds without a response to the first request before a second one is sent
 
 _CONTENT_RANGE_RE = re.compile(r"bytes (\d+)-(\d+)/(\d+|\*)")
 # Headers that are set per request (or must not be forwarded to a raw byte stream).
@@ -116,8 +117,20 @@ class HttpStream:
         not_before: float = 0.0,
         chunk_size: int = CHUNK_SIZE,
         size: int | None = None,
+        hedge: bool = False,
+        eager: bool = False,
     ) -> None:
         self.url = url
+        # Playback only: when the first request gets no answer for HEDGE_AFTER seconds, a second
+        # connection asks too and the faster one wins. Responses are normally there in ~20 ms
+        # (phone host, YouTube); now and then one takes 0.5 s or more, which is what the listener
+        # of a track that is about to start would wait for.
+        self.hedge = hedge
+        # ``eager``: ask at once instead of waiting for ``not_before``, and wait for it only if the
+        # first answer is a refusal. YouTube's "available_at" (yt-dlp sleeps for it) is up to
+        # ~4 s ahead, but on the phone host the data was served and identical at once every time
+        # (checked byte for byte), so the wait is only worth it when the server really refuses.
+        self.eager = eager
         self.headers = dict(headers or {})
         self.not_before = not_before
         self.chunk_size = chunk_size
@@ -208,7 +221,7 @@ class HttpStream:
     def _run(self) -> None:
         try:
             delay = self.not_before - time.time()
-            if delay > 0 and self._cancel.wait(min(delay, MAX_START_WAIT)):
+            if not self.eager and delay > 0 and self._cancel.wait(min(delay, MAX_START_WAIT)):
                 return
             self._fetch_all()
         except StreamError as e:
@@ -244,6 +257,14 @@ class HttpStream:
                 # googlevideo now and then answers 403 to a request that works a moment later
                 if e.status not in (401, 403) or self._cancel.is_set():
                     raise
+                if self.eager and self.not_before > time.time():
+                    # refused before the time the site named: wait for it, then ask again
+                    self._drop_connection()
+                    pause = min(self.not_before - time.time(), MAX_START_WAIT)
+                    self.not_before = 0.0
+                    if self._cancel.wait(pause):
+                        return
+                    continue
                 now = time.monotonic()
                 refused_since = refused_since or now
                 if refusals >= len(REFUSED_DELAYS) or now - refused_since > REFUSED_BUDGET:
@@ -273,33 +294,32 @@ class HttpStream:
         if self.total is not None and self._pos < self.total:
             raise StreamError(f"stream ended at byte {self._pos} of {self.total}")
 
+    def _new_connection(self) -> http.client.HTTPConnection:
+        parts = urlsplit(self.url)
+        if parts.scheme == "https":
+            return http.client.HTTPSConnection(
+                parts.hostname,
+                parts.port,
+                timeout=SOCKET_TIMEOUT,
+                context=_ssl_context(),
+                source_address=("0.0.0.0", 0),  # IPv4, like the extraction (URLs are IP-bound)
+            )
+        if parts.scheme == "http":
+            return http.client.HTTPConnection(
+                parts.hostname,
+                parts.port,
+                timeout=SOCKET_TIMEOUT,
+                source_address=("0.0.0.0", 0),
+            )
+        raise StreamError(f"unsupported URL scheme {parts.scheme!r}")
+
     def _connect(self) -> http.client.HTTPConnection:
         if self._conn is None:
-            parts = urlsplit(self.url)
-            if parts.scheme == "https":
-                conn = http.client.HTTPSConnection(
-                    parts.hostname,
-                    parts.port,
-                    timeout=SOCKET_TIMEOUT,
-                    context=_ssl_context(),
-                    source_address=("0.0.0.0", 0),  # IPv4, like the extraction (URLs are IP-bound)
-                )
-            elif parts.scheme == "http":
-                conn = http.client.HTTPConnection(
-                    parts.hostname,
-                    parts.port,
-                    timeout=SOCKET_TIMEOUT,
-                    source_address=("0.0.0.0", 0),
-                )
-            else:
-                raise StreamError(f"unsupported URL scheme {parts.scheme!r}")
-            self._conn = conn
+            self._conn = self._new_connection()
         return self._conn
 
-    def _drop_connection(self) -> None:
-        conn, self._conn = self._conn, None
-        if conn is None:
-            return
+    @staticmethod
+    def _close_connection(conn: http.client.HTTPConnection) -> None:
         sock = getattr(conn, "sock", None)
         if sock is not None:
             with contextlib.suppress(OSError):
@@ -307,14 +327,73 @@ class HttpStream:
         with contextlib.suppress(Exception):
             conn.close()
 
-    def _fetch_range(self, start: int, end: int) -> bool:
-        """Fetch bytes ``start``-``end`` into the queue; True when the resource is complete."""
+    def _drop_connection(self) -> None:
+        conn, self._conn = self._conn, None
+        if conn is not None:
+            self._close_connection(conn)
+
+    def _send(
+        self, conn: http.client.HTTPConnection, start: int, end: int
+    ) -> http.client.HTTPResponse:
         parts = urlsplit(self.url)
         target = (parts.path or "/") + (f"?{parts.query}" if parts.query else "")
         headers = {**self.headers, "Accept-Encoding": "identity", "Range": f"bytes={start}-{end}"}
-        conn = self._connect()
         conn.request("GET", target, headers=headers)
-        resp = conn.getresponse()
+        return conn.getresponse()
+
+    def _hedged_response(self, start: int, end: int) -> http.client.HTTPResponse:
+        """The response to the first request: sent on the main connection, and on a second one
+        too if the answer takes longer than HEDGE_AFTER. The first to answer wins."""
+        answers: queue.Queue = queue.Queue()
+        connections = [self._connect()]
+        losers: list[http.client.HTTPConnection] = []
+
+        def attempt(conn: http.client.HTTPConnection) -> None:
+            try:
+                answers.put((conn, self._send(conn, start, end), None))
+            except Exception as e:
+                answers.put((conn, None, e))
+            if conn in losers:  # it lost while it was still connecting: close what it opened
+                self._close_connection(conn)
+
+        def spawn(conn: http.client.HTTPConnection) -> None:
+            threading.Thread(
+                target=attempt, args=(conn,), daemon=True, name="noteblock-hedge"
+            ).start()
+
+        spawn(connections[0])
+        begun = time.monotonic()
+        pending, error = 1, None
+        while pending:
+            try:
+                conn, resp, failure = answers.get(timeout=0.05)
+            except queue.Empty:
+                if self._cancel.is_set():
+                    break
+                if len(connections) == 1 and time.monotonic() - begun >= HEDGE_AFTER:
+                    log.debug("No answer after %.1fs; asking on a second connection", HEDGE_AFTER)
+                    connections.append(self._new_connection())
+                    spawn(connections[1])
+                    pending += 1
+                continue
+            pending -= 1
+            if failure is None:
+                losers.extend(c for c in connections if c is not conn)
+                for other in losers:  # the slower one: closed, its thread ends with an error
+                    threading.Thread(target=self._close_connection, args=(other,)).start()
+                self._conn = conn
+                return resp
+            error = error or failure
+        for conn in connections:
+            self._close_connection(conn)
+        raise error or OSError("closed")
+
+    def _fetch_range(self, start: int, end: int) -> bool:
+        """Fetch bytes ``start``-``end`` into the queue; True when the resource is complete."""
+        if self.hedge and self.received == 0 and start == 0 and self._conn is None:
+            resp = self._hedged_response(start, end)  # the very first request of a stream
+        else:
+            resp = self._send(self._connect(), start, end)
         status = resp.status
         if status in (301, 302, 303, 307, 308) and resp.getheader("Location"):
             location = resp.getheader("Location")

@@ -7,6 +7,7 @@ import threading
 import time
 import types
 import unittest
+from unittest import mock
 
 from noteblock import streaming
 
@@ -25,9 +26,18 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):  # noqa: N802
         cls = type(self)
         cls.seen.append(self.headers.get("Range", ""))
+        if cls.mode == "slow_first":  # the first connection's first request is answered late
+            cls.requests = getattr(cls, "requests", 0) + 1
+            if cls.requests == 1:
+                time.sleep(0.6)
         if self.path.startswith("/moved"):
             self.send_response(302)
             self.send_header("Location", "/file")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        if cls.mode == "403_until" and time.time() < cls.until:
+            self.send_response(403)
             self.send_header("Content-Length", "0")
             self.end_headers()
             return
@@ -142,6 +152,108 @@ class HttpStreamTest(ServerCase):
         stream = streaming.HttpStream(self.url)
         self.assertEqual(self.drain(stream), DATA)
         self.assertIsNone(stream.error)
+
+
+class EagerTest(ServerCase):
+    def first_byte(self, stream) -> float:
+        began = time.monotonic()
+        data = stream.read(1000, timeout=5)
+        took = time.monotonic() - began
+        self.assertEqual(data, DATA[:1000])
+        stream.close()
+        return took
+
+    def test_an_eager_stream_does_not_wait_for_the_time_the_site_named(self):
+        stream = streaming.HttpStream(self.url, not_before=time.time() + 1.0, eager=True)
+        self.assertLess(self.first_byte(stream), 0.5)
+
+    def test_a_patient_stream_still_waits(self):
+        stream = streaming.HttpStream(self.url, not_before=time.time() + 0.4)
+        self.assertGreater(self.first_byte(stream), 0.3)
+
+    def test_a_refusal_before_that_time_waits_for_it_and_asks_again(self):
+        Handler.mode, Handler.until = "403_until", time.time() + 0.6
+        stream = streaming.HttpStream(self.url, not_before=time.time() + 0.7, eager=True)
+        self.assertGreater(self.first_byte(stream), 0.5)
+        self.assertIsNone(stream.error)
+        self.assertEqual(Handler.seen[0], Handler.seen[1])
+
+    def test_a_refusal_after_that_time_is_final(self):
+        Handler.mode = "403"
+        stream = streaming.HttpStream(self.url, not_before=time.time() - 1, eager=True)
+        self.assertEqual(self.drain(stream), b"")
+        self.assertEqual(stream.error.status, 403)
+
+    def test_an_eager_refusal_is_reported_after_the_wait(self):
+        Handler.mode = "403"
+        stream = streaming.HttpStream(self.url, not_before=time.time() + 0.3, eager=True)
+        began = time.monotonic()
+        self.assertEqual(self.drain(stream), b"")
+        self.assertEqual(stream.error.status, 403)
+        self.assertGreater(time.monotonic() - began, 0.25)
+
+    def test_closing_during_the_wait_ends_the_stream(self):
+        Handler.mode = "403"
+        stream = streaming.HttpStream(self.url, not_before=time.time() + 30, eager=True)
+        stream.start()
+        time.sleep(0.2)
+        began = time.monotonic()
+        stream.close()
+        self.assertEqual(stream.read(10, timeout=2), b"")
+        self.assertLess(time.monotonic() - began, 1.5)
+
+
+class HedgeTest(ServerCase):
+    def setUp(self):
+        super().setUp()
+        Handler.requests = 0
+        Handler.mode = "slow_first"
+        patch = mock.patch.object(streaming, "HEDGE_AFTER", 0.1)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def first_byte(self, **kwargs) -> float:
+        stream = streaming.HttpStream(self.url, chunk_size=300_000, **kwargs)
+        began = time.monotonic()
+        data = stream.read(1000, timeout=5)
+        took = time.monotonic() - began
+        self.assertEqual(data, DATA[:1000])
+        stream.close()
+        return took
+
+    def test_a_slow_first_answer_is_beaten_by_a_second_connection(self):
+        self.assertLess(self.first_byte(hedge=True), 0.4)
+        self.assertEqual(Handler.seen[:2], ["bytes=0-299999"] * 2)  # the same request, twice
+
+    def test_without_hedging_the_slow_answer_is_waited_for(self):
+        self.assertGreater(self.first_byte(), 0.5)
+        self.assertEqual(Handler.requests, 1)
+
+    def test_a_fast_answer_sends_no_second_request(self):
+        Handler.mode = "ok"
+        self.first_byte(hedge=True)
+        self.assertEqual(Handler.seen[0], "bytes=0-299999")
+        self.assertEqual(len(Handler.seen), 1)
+
+    def test_the_whole_stream_is_intact_after_a_hedge(self):
+        stream = streaming.HttpStream(self.url, chunk_size=300_000, hedge=True)
+        self.assertEqual(self.drain(stream), DATA)
+        self.assertIsNone(stream.error)
+
+    def test_a_refusal_with_hedging_is_still_reported(self):
+        Handler.mode = "403"
+        stream = streaming.HttpStream(self.url, hedge=True)
+        self.assertEqual(self.drain(stream), b"")
+        self.assertEqual(stream.error.status, 403)
+
+    def test_a_refused_connection_raises_the_error(self):
+        stream = streaming.HttpStream(self.url, hedge=True)
+        with (
+            mock.patch.object(streaming.HttpStream, "_send", side_effect=OSError("refused")),
+            mock.patch.object(streaming, "MAX_FAILURES", 1),
+        ):
+            self.assertEqual(self.drain(stream), b"")
+        self.assertIsNotNone(stream.error)
 
 
 class OpenTest(ServerCase):

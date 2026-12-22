@@ -26,7 +26,7 @@ from urllib.parse import parse_qs, urlparse
 import aiohttp
 import yt_dlp
 
-from . import ytmusic
+from . import audiostore, ytmusic
 from .ttlcache import TTLCache
 
 if TYPE_CHECKING:
@@ -72,6 +72,11 @@ POT_PLAYER_CLIENTS = ("default", "mweb")
 # yt-dlp's default clients. YTDLP_PLAYER_CLIENTS overrides the list (or "default" restores
 # yt-dlp's own choice); account cookies and a PO token provider switch it off.
 FAST_PLAYER_CLIENTS = ("visionos",)
+# Now and then YouTube refuses (HTTP 403) the stream URLs of the fast client for every video for a
+# while: each track then costs a lookup, a refused stream (1.3 s), and a second lookup with the
+# default clients (about 4 s). After such a refusal the default clients are used at once for this
+# long, then the fast one is tried again.
+FAST_REFUSED_SECONDS = 10 * 60
 
 YOUTUBE_HOSTS = {"youtube.com", "m.youtube.com", "music.youtube.com", "youtu.be"}
 SOUNDCLOUD_HOSTS = {"soundcloud.com", "m.soundcloud.com", "on.soundcloud.com"}
@@ -268,6 +273,27 @@ def pot_provider_url() -> str | None:
 def _configured_clients() -> list[str]:
     configured = os.getenv("YTDLP_PLAYER_CLIENTS") or ""
     return [c for c in re.split(r"[\s,]+", configured) if c]
+
+
+_fast_refused_until = 0.0
+
+
+def fast_refused() -> bool:
+    """Whether the fast client's URLs were refused recently (lookups use the default clients)."""
+    return time.monotonic() < _fast_refused_until
+
+
+def note_fast_refused() -> None:
+    """A stream URL of the fast client was refused: use the default clients for a while."""
+    global _fast_refused_until
+    if not uses_fast_clients():
+        return
+    if not fast_refused():
+        log.info(
+            "The fast YouTube client's URLs are refused; using the default clients for %d minutes",
+            FAST_REFUSED_SECONDS // 60,
+        )
+    _fast_refused_until = time.monotonic() + FAST_REFUSED_SECONDS
 
 
 def uses_fast_clients() -> bool:
@@ -515,6 +541,15 @@ def _remember(query: str, plain: bool, info: dict, *, flat: bool) -> None:
         _SEARCH_MAP.put(query, str(video["id"]), SEARCH_MAP_TTL)
 
 
+_INFLIGHT: dict[tuple, asyncio.Future] = {}  # extractions running now: callers share them
+
+
+def _inflight_done(key: tuple, task: asyncio.Future) -> None:
+    if _INFLIGHT.get(key) is task:
+        del _INFLIGHT[key]
+    _consume_exception(task)
+
+
 async def _extract(
     query: str,
     *,
@@ -527,11 +562,33 @@ async def _extract(
 
     ``plain`` skips the fast player clients and selects ``PLAIN_AUDIO_FORMAT``. Results for single
     videos and searches are served from a short-lived cache (see ``_remember``); a search whose
-    first result is known skips the search and extracts that video directly.
+    first result is known skips the search and extracts that video directly. The same extraction
+    asked for twice at once (a speculative one from the /play autocomplete, then /play itself) runs
+    once.
     """
+    if not plain and fast_refused() and is_youtube_query(query):
+        plain = True
     if (cached := _LOOKUPS.get((query, plain))) is not None:
         log.debug("Lookup cache hit for %r", query)
         return cached
+    key = (query, flat, limit, plain)
+    task = _INFLIGHT.get(key)
+    if task is None or task.done():
+        task = _INFLIGHT[key] = asyncio.ensure_future(
+            _extract_new(query, flat=flat, limit=limit, quiet_errors=quiet_errors, plain=plain)
+        )
+        task.add_done_callback(functools.partial(_inflight_done, key))
+    return await asyncio.shield(task)  # a caller that gives up doesn't abort the others
+
+
+async def _extract_new(
+    query: str,
+    *,
+    flat: bool,
+    limit: int,
+    quiet_errors: bool,
+    plain: bool,
+) -> dict:
     if not flat and query.startswith("ytsearch1:") and (video_id := _SEARCH_MAP.get(query)):
         try:
             info = await _extract(
@@ -701,6 +758,11 @@ class Track:
     # The YouTube video that YouTube Music's search picked for this song (see ytmusic.py).
     _match: ytmusic.Match | None = field(default=None, repr=False, compare=False)
     _matched: bool = field(default=False, repr=False, compare=False)
+    # Persistent audio store (audiostore.py): the key of this track's file, the queries that led to
+    # it ("q:<text>", "sp:<spotify id>") and what a repeat needs to rebuild a Spotify track.
+    store_key: str | None = field(default=None, repr=False, compare=False)
+    aliases: list[str] = field(default_factory=list, repr=False, compare=False)
+    alias_meta: dict | None = field(default=None, repr=False, compare=False)
 
     def apply_info(self, info: dict, *, safe: dict | None = None) -> None:
         """Take over a lookup result; ``safe`` is ``info`` already made JSON-safe (it takes ~30 ms
@@ -730,6 +792,17 @@ class Track:
     def fresh(self) -> bool:
         """Whether ``stream_url`` is resolved and still trusted (stream URLs expire)."""
         return bool(self.stream_url) and time.monotonic() - self.resolved_at < self.ttl
+
+    @property
+    def needs_lookup(self) -> bool:
+        """Whether :meth:`resolve` has something to do before this track can be streamed (a track
+        in the persistent store plays from its file instead)."""
+        return not self.stored and not self.fresh
+
+    @property
+    def stored(self) -> bool:
+        """Whether this track's audio is in the persistent store (no lookup is needed to play)."""
+        return audiostore.STORE.has(self.store_key)
 
     async def resolve(self) -> None:
         """Make sure ``stream_url`` is fresh. Concurrent calls share a single lookup."""
@@ -814,6 +887,130 @@ class TrackList(list[Track]):
         super().__init__(tracks)
         self.artist = artist
         self.latest = latest  # the artist's newest tracks rather than the most popular ones
+
+
+# --------------------------------------------------------------------------- stored audio
+
+YTM_TOKEN_RE = re.compile(r"^ytm:([\w-]{11})$")  # what the /play autocomplete offers for a song
+VIDEO_ID_RE = re.compile(r"^[\w-]{11}$")
+
+
+def expand_token(query: str) -> str:
+    """``ytm:<video id>`` (a suggestion of the /play autocomplete) as the video's URL."""
+    if m := YTM_TOKEN_RE.match(query):
+        return f"https://www.youtube.com/watch?v={m.group(1)}"
+    return query
+
+
+def youtube_video_id(url: str) -> str | None:
+    """The video id of a link to a single YouTube video (watch, youtu.be, shorts), else None."""
+    parsed = urlparse(url)
+    host = _host(url)
+    parts = [p for p in parsed.path.split("/") if p]
+    video = ""
+    if host == "youtu.be":
+        video = parts[0] if parts else ""
+    elif host in {"youtube.com", "m.youtube.com", "music.youtube.com"}:
+        if parsed.path == "/watch":
+            video = (parse_qs(parsed.query).get("v") or [""])[0]
+        elif len(parts) == 2 and parts[0] in ("shorts", "live"):
+            video = parts[1]
+    return video if VIDEO_ID_RE.match(video) else None
+
+
+def is_stored_link(query: str) -> bool:
+    """Whether ``query`` links a YouTube video whose audio is in the persistent store (it plays
+    without contacting YouTube, also while the bot is on hold)."""
+    video = youtube_video_id(expand_token(query.strip().strip("<>")))
+    return video is not None and audiostore.STORE.has(audiostore.youtube_key(video))
+
+
+def text_alias(text: str) -> str:
+    return "q:" + " ".join(text.casefold().split())
+
+
+def _attach_store(track: Track, key: str | None = None) -> bool:
+    """Make ``track`` use its file of the persistent store (found by ``key`` or by its aliases),
+    so playing it needs no lookup. False if there is no such file."""
+    store = audiostore.STORE
+    if key is None:
+        for alias in track.aliases:
+            if entry := store.alias_get(alias):
+                key = entry["key"]
+                break
+    meta = store.meta(key)
+    if meta is None:
+        return False
+    track.store_key = key
+    track.acodec = meta.get("acodec")
+    track.abr = meta.get("abr")
+    track.source_url = track.source_url or meta.get("webpage_url")
+    track.duration = track.duration or _int(meta.get("duration"))
+    track.thumbnail = track.thumbnail or meta.get("thumbnail")
+    # just enough for the player (WebM/Opus is read natively) and the store; a lookup replaces it
+    track.info = {
+        "id": meta.get("id"),
+        "extractor_key": meta.get("extractor_key"),
+        "ext": meta.get("ext"),
+    }
+    return True
+
+
+def stored_track(key: str, *, query: str | None = None, alias: str | None = None) -> Track | None:
+    """A track rebuilt from the persistent store (no network), None if its file isn't there."""
+    store = audiostore.STORE
+    meta = store.meta(key)
+    if meta is None:
+        return None
+    alias_meta = (store.alias_get(alias) or {}).get("meta") if alias else None
+    if alias_meta and alias_meta.get("name"):  # a Spotify track keeps its own title
+        track = SpotifyResolver._make_track(
+            alias_meta.get("artist", ""),
+            alias_meta["name"],
+            _int(alias_meta.get("duration")),
+            alias_meta.get("link"),
+        )
+    else:
+        link = meta.get("webpage_url") or query or ""
+        track = Track(
+            title=meta.get("title") or key,
+            query=query or link,
+            uploader=meta.get("uploader", ""),
+            artist=meta.get("artist", ""),
+            name=meta.get("name", ""),
+            duration=_int(meta.get("duration")),
+            webpage_url=link or None,
+            thumbnail=meta.get("thumbnail"),
+        )
+    if alias and alias not in track.aliases:
+        track.aliases.append(alias)
+    return track if _attach_store(track, key) else None
+
+
+async def prefetch(query: str, spotify: SpotifyResolver, session: aiohttp.ClientSession) -> bool:
+    """Do ahead what /play ``query`` would do first, so that /play finds it in the caches: the
+    extraction of a single YouTube video, or the lookup of a Spotify track. Best effort; True when
+    something was (or already is) ready."""
+    query = expand_token(query.strip().strip("<>"))
+    if not re.match(r"https?://", query, re.IGNORECASE):
+        return False
+    host = _host(query)
+    try:
+        if host in YOUTUBE_HOSTS and (video := youtube_video_id(query)):
+            if audiostore.STORE.has(audiostore.youtube_key(video)):
+                return True
+            if youtube_blocked():
+                return False
+            await _extract(query, flat=True)  # what /play does with this link
+            return True
+        if host in SPOTIFY_HOSTS and not youtube_blocked():
+            tracks = await spotify.resolve(query, session)
+            if len(tracks) == 1 and tracks.artist is None and not tracks[0].stored:
+                await tracks[0].resolve()
+                return True
+    except (SourceError, aiohttp.ClientError, TimeoutError, OSError) as e:
+        log.debug("Prefetch of %r failed: %s", query, e)
+    return False
 
 
 # --------------------------------------------------------------------------- YouTube / SoundCloud
@@ -1031,6 +1228,10 @@ async def _resolve_youtube_channel(videos_url: str) -> TrackList:
 # --------------------------------------------------------------------------- Spotify
 
 
+SPOTIFY_TRACK_TTL = 10 * 60  # a looked-up Spotify track link is remembered this long
+_SPOTIFY_TRACKS: TTLCache[list] = TTLCache(128)  # track id -> its (artist, name, ...) tuples
+
+
 class SpotifyResolver:
     """Spotify doesn't allow streaming, so we read track metadata and find the audio on YouTube."""
 
@@ -1057,6 +1258,9 @@ class SpotifyResolver:
         if not m:
             raise SourceError("Only Spotify track, album, playlist and artist links are supported.")
         kind, sid = m.groups()
+        if kind == "track" and (entry := audiostore.STORE.alias_get(f"sp:{sid}")):
+            if track := stored_track(entry["key"], alias=f"sp:{sid}"):  # played before
+                return TrackList([track])
 
         artist: str | None = None
         limit = ARTIST_TOP_TRACKS if kind == "artist" else MAX_PLAYLIST_TRACKS
@@ -1076,6 +1280,16 @@ class SpotifyResolver:
         The API refuses private, editorial and algorithmic playlists (404) and may return nothing;
         the embed page still lists those. Without API credentials only the pages are used.
         """
+        if kind == "track" and (known := _SPOTIFY_TRACKS.get(sid)) is not None:
+            return known  # looked at a moment ago (the /play autocomplete does that ahead)
+        items = await self._resolve_items_uncached(kind, sid, url, session)
+        if kind == "track":
+            _SPOTIFY_TRACKS.put(sid, items, SPOTIFY_TRACK_TTL)
+        return items
+
+    async def _resolve_items_uncached(
+        self, kind: str, sid: str, url: str, session: aiohttp.ClientSession
+    ):
         api_failed = False
         if self.sp is not None:
             try:
@@ -1136,7 +1350,7 @@ class SpotifyResolver:
 
     @staticmethod
     def _make_track(artist: str, name: str, duration: int | None, link: str | None) -> Track:
-        return Track(
+        track = Track(
             artist=artist,
             name=name,
             title=f"{artist} — {name}" if artist else name,
@@ -1145,6 +1359,12 @@ class SpotifyResolver:
             duration=duration,
             webpage_url=link,
         )
+        m = SPOTIFY_RE.search(link or "")
+        if m and m.group(1) == "track":  # remembered with its audio, see audiostore.py
+            track.aliases = [f"sp:{m.group(2)}"]
+            track.alias_meta = {"artist": artist, "name": name, "duration": duration, "link": link}
+            _attach_store(track)
+        return track
 
     async def search_track(self, text: str) -> Track | None:
         """Find a track by free text via the Spotify API; None if unavailable or not found."""
@@ -1409,6 +1629,7 @@ async def prewarm(spotify: SpotifyResolver | None = None) -> None:
         youtube(),
         step("FFmpeg", asyncio.to_thread(ffmpeg)),
         step("YouTube Music search", ytmusic.find_video("Rick Astley", "Never Gonna Give You Up")),
+        step("YouTube Music suggestions", ytmusic.suggest("rick astley never gonna")),
     ]
     if spotify is not None and spotify.sp is not None:
         token = spotify.sp.auth_manager.get_access_token
@@ -1431,24 +1652,32 @@ def _host(url: str) -> str:
 async def resolve(
     query: str, spotify: SpotifyResolver, session: aiohttp.ClientSession
 ) -> TrackList:
-    query = query.strip().strip("<>")
+    query = expand_token(query.strip().strip("<>"))
     if not query:
         raise SourceError("Empty query.")
 
     if not re.match(r"https?://", query, re.IGNORECASE):
+        alias = text_alias(query)  # typed before and played: its audio is in the store
+        if entry := audiostore.STORE.alias_get(alias):
+            if track := stored_track(entry["key"], alias=alias):
+                return TrackList([track])
         # Spotify names the song, YouTube Music finds its video: ask both at the same time.
         track, video = await asyncio.gather(
             spotify.search_track(query),
             ytmusic.find_text(query) if not youtube_blocked() else _none(),
         )
         if track is None:
-            return TrackList(await _search_text(query))
+            found = await _search_text(query)
+            if found:
+                found[0].aliases.append(alias)
+            return TrackList(found)
         if (
             video is not None
             and track.name
             and ytmusic.agrees(video, track.artist, track.name, track.duration)
         ):
             track._match, track._matched = video, True  # no second search for this song
+        track.aliases.append(alias)
         return TrackList([track])
 
     host = _host(query)
@@ -1458,6 +1687,11 @@ async def resolve(
         return await _resolve_soundcloud_artist(user)
     if channel := _youtube_channel_videos(query):
         return await _resolve_youtube_channel(channel)
+    if host in YOUTUBE_HOSTS and (video := youtube_video_id(query)):
+        if track := stored_track(
+            audiostore.youtube_key(video), query=f"https://www.youtube.com/watch?v={video}"
+        ):
+            return TrackList([track])  # played before: no lookup at all
     if host in YOUTUBE_HOSTS or host in SOUNDCLOUD_HOSTS:
         return TrackList(await _resolve_ytdlp(query))
     raise SourceError("Only YouTube, SoundCloud and Spotify links are supported.")
