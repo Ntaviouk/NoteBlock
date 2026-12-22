@@ -1,11 +1,14 @@
 """Per-server cache of whole audio files, so next / previous / seek start instantly.
 
-A server's :class:`TrackCache` keeps the audio of the tracks around the one that is playing in a
-temp directory: the one that just finished (``previous``), the playing one (for seeking) and the
-next ones. Tracks are downloaded one at a time, in this process from the stream URL the lookup
-found (see ``streaming.py``) or, when that is not possible, by ``python -m yt_dlp
---load-info-json`` (so the extraction that resolved the track is not repeated). They keep their
-original container and codec.
+A server's :class:`TrackCache` keeps the audio of the tracks around the one that is playing: the
+one that just finished (``previous``), the playing one (for seeking) and the next ones. Tracks are
+downloaded one at a time, in this process from the stream URL the lookup found (see
+``streaming.py``) or, when that is not possible, by ``python -m yt_dlp --load-info-json`` (so the
+extraction that resolved the track is not repeated). They keep their original container and codec.
+
+Finished files go to the persistent store (``audiostore.py``) when it can hold them, so a track
+that was played once starts from disk later, also after a restart. Only when the store is off, or
+the track has no usable id, a file lives in this server's temp directory and is deleted with it.
 """
 
 from __future__ import annotations
@@ -25,6 +28,7 @@ import time
 from collections.abc import Awaitable, Callable, Iterable
 from typing import TYPE_CHECKING
 
+from . import audiostore
 from .sources import ytdlp_cli_args
 from .streaming import (
     HttpStream,
@@ -40,11 +44,9 @@ if TYPE_CHECKING:
 
 log = logging.getLogger(__name__)
 
-# Megabytes of audio kept in the cache at most, over all servers; 0 turns the cache off.
-try:
-    CACHE_LIMIT = max(int(os.getenv("AUDIO_CACHE_MB", "200")), 0) * 1024 * 1024
-except ValueError:
-    CACHE_LIMIT = 200 * 1024 * 1024
+# Bytes of audio kept in the cache at most (AUDIO_CACHE_MB, default 500), over all servers and
+# sessions; 0 turns the cache off.
+CACHE_LIMIT = audiostore.LIMIT
 MAX_TRACK_BYTES = 80 * 1024 * 1024  # longer recordings (podcasts, mixes) are streamed instead
 DOWNLOAD_TIMEOUT = 15 * 60  # seconds a single download may take
 ROOT = os.path.join(tempfile.gettempdir(), "noteblock-cache")
@@ -75,7 +77,8 @@ def stop_process(proc: subprocess.Popen) -> None:
 
 
 def wipe_all() -> None:
-    """Delete every cached file (stale leftovers of an earlier run); call it at startup."""
+    """Delete the temp files of an earlier run; call it at startup. The persistent store
+    (``audiostore.py``) is not touched: it is meant to survive."""
     shutil.rmtree(ROOT, ignore_errors=True)
 
 
@@ -115,6 +118,7 @@ def _download_direct(track: Track, work: str, cancelled: threading.Event) -> str
         request_headers(info),
         not_before=time.time() + start_delay(info),
         size=size if isinstance(size, int) and size > 0 else None,
+        eager=True,  # (the site's wait only matters if the first request is refused)
     )
     path = os.path.join(work, f"out.{ext}")
     try:
@@ -199,16 +203,51 @@ def _download_ytdlp(track: Track, work: str, cancelled: threading.Event) -> str 
             stop_process(proc)
 
 
-def _download_blocking(track: Track, directory: str, cancelled: threading.Event) -> str | None:
+def track_key(track: Track) -> str | None:
+    """The persistent store's key of ``track`` (known once its video is looked up)."""
+    if track.store_key is None:
+        track.store_key = audiostore.key_for_info(track.info)
+    return track.store_key
+
+
+def track_meta(track: Track) -> dict:
+    """What the store remembers of ``track`` so a later /play can skip the lookup."""
+    info = track.info or {}
+    return {
+        "title": info.get("title") or track.title,
+        "duration": track.duration,
+        "uploader": track.uploader,
+        "artist": _plain(info.get("artist")) or track.artist,
+        "name": _plain(info.get("track")) or track.name,
+        "thumbnail": track.thumbnail,
+        "webpage_url": info.get("webpage_url") or track.webpage_url or track.source_url,
+        "acodec": track.acodec,
+        "abr": track.abr,
+        "ext": str(info.get("ext") or ""),
+        "id": info.get("id"),
+        "extractor_key": info.get("extractor_key"),
+    }
+
+
+def _plain(value) -> str:
+    return value.strip() if isinstance(value, str) else ""
+
+
+def _download_blocking(
+    track: Track, directory: str, cancelled: threading.Event, key: str | None = None
+) -> str | None:
     """Download ``track`` into ``directory``; the path of the finished file, None on failure.
 
     The audio is fetched in this process when its stream URL allows it, else (or if that fails)
     by yt-dlp. A scratch directory ``<uid>.*.dl`` holds the partial file; the finished file is then
-    moved to ``<uid>.<ext>``, so a file with that name is always whole.
+    moved to ``<uid>.<ext>``, so a file with that name is always whole. With a ``key`` the scratch
+    directory is inside the persistent store and the file is moved into it as ``key``.
     """
     work = None
     try:
-        work = tempfile.mkdtemp(prefix=f"{track.uid}.", suffix=".dl", dir=directory)
+        store = audiostore.STORE
+        scratch = store.work_dir() if key is not None else directory
+        work = tempfile.mkdtemp(prefix=f"{track.uid}.", suffix=".dl", dir=scratch)
         while not _DOWNLOAD_LOCK.acquire(timeout=0.2):
             if cancelled.is_set():
                 return None
@@ -222,6 +261,9 @@ def _download_blocking(track: Track, directory: str, cancelled: threading.Event)
                 found = _download_ytdlp(track, work, cancelled)
             if found is None:
                 return None
+            if key is not None:
+                aliases = [(alias, track.alias_meta) for alias in track.aliases]
+                return store.add(key, found, track_meta(track), aliases)
             final = os.path.join(directory, f"{track.uid}{os.path.splitext(found)[1]}")
             os.replace(found, final)
             return final
@@ -251,6 +293,7 @@ class TrackCache:
         self._failed: set[str] = set()  # downloads that failed; not retried while still wanted
         self._wanted: list[Track] = []
         self._active: str | None = None  # uid being downloaded
+        self._key: str | None = None  # store key of the download in progress
         self._worker: asyncio.Task | None = None
         self._closed = False
 
@@ -263,7 +306,9 @@ class TrackCache:
         path = self._files.get(track.uid)
         if path is not None and not os.path.exists(path):
             del self._files[track.uid]
-            return None
+            path = None
+        if path is None and (stored := audiostore.STORE.path(track_key(track))):
+            path = self._files[track.uid] = stored  # played before: the file is still there
         return path
 
     def sync(self, keep: Iterable[Track], want: Iterable[Track]) -> None:
@@ -273,11 +318,14 @@ class TrackCache:
         """
         if self._closed or not self.enabled:
             return
+        keep = list(keep)
         keep_ids = {t.uid for t in keep}
         for uid in [u for u in self._files if u not in keep_ids]:
-            with contextlib.suppress(OSError):
-                os.remove(self._files[uid])
-            del self._files[uid]
+            path = self._files.pop(uid)
+            if not audiostore.STORE.contains(path):  # store files stay, others are only ours
+                with contextlib.suppress(OSError):
+                    os.remove(path)
+        audiostore.STORE.pin(self, {k for t in keep if (k := track_key(t))})
         self._failed &= keep_ids
         self._wanted = [t for t in want if t.uid in keep_ids]
         worker = self._worker
@@ -289,7 +337,7 @@ class TrackCache:
             self._worker = asyncio.create_task(self._run(), name=f"cache-{self.dir}")
 
     def _needs(self, track: Track) -> bool:
-        return track.uid not in self._files and track.uid not in self._failed
+        return track.uid not in self._failed and self.path(track) is None
 
     async def _run(self) -> None:
         while not self._closed:
@@ -309,8 +357,9 @@ class TrackCache:
             if path is None:
                 self._failed.add(track.uid)
             elif self._closed or track.uid not in {t.uid for t in self._wanted}:
-                with contextlib.suppress(OSError):
-                    os.remove(path)
+                if not audiostore.STORE.contains(path):  # a stored file is kept for next time
+                    with contextlib.suppress(OSError):
+                        os.remove(path)
             else:
                 self._files[track.uid] = path
                 if self._on_change is not None:
@@ -329,10 +378,20 @@ class TrackCache:
         size = _estimated_size(track)
         if size is not None and size > MAX_TRACK_BYTES:
             return None
-        if await asyncio.to_thread(_dir_size, ROOT) + (size or 0) > CACHE_LIMIT:  # walks the disk
-            log.info("Audio cache is full; not caching %r", track.title)
-            return None
-        os.makedirs(self.dir, exist_ok=True)
+        store = audiostore.STORE
+        key = track_key(track)
+        if key is not None and store.enabled:
+            # room in the persistent store (evicts the least recently used files); else temp files
+            if not await asyncio.to_thread(store.reserve, size or 10 * 1024 * 1024):
+                log.info("Audio cache is full; not caching %r", track.title)
+                return None
+            self._key = key
+        else:
+            self._key = None
+            if await asyncio.to_thread(_dir_size, ROOT) + (size or 0) > CACHE_LIMIT:
+                log.info("Audio cache is full; not caching %r", track.title)
+                return None
+            os.makedirs(self.dir, exist_ok=True)
         for attempt in (1, 2):
             path = await self._download(track)
             if path is not None or attempt == 2:
@@ -353,7 +412,7 @@ class TrackCache:
     async def _download(self, track: Track) -> str | None:
         cancelled = threading.Event()
         future = asyncio.ensure_future(
-            asyncio.to_thread(_download_blocking, track, self.dir, cancelled)
+            asyncio.to_thread(_download_blocking, track, self.dir, cancelled, self._key)
         )
         try:
             return await asyncio.shield(future)
@@ -367,12 +426,16 @@ class TrackCache:
         path = self._files.pop(track.uid, None)
         self._failed.add(track.uid)
         if path is not None:
-            with contextlib.suppress(OSError):
-                os.remove(path)
+            if audiostore.STORE.contains(path):
+                audiostore.STORE.remove(track.store_key)  # damaged: don't offer it again
+            else:
+                with contextlib.suppress(OSError):
+                    os.remove(path)
 
     async def close(self) -> None:
-        """Stop downloading and delete everything this server cached."""
+        """Stop downloading and delete this server's temp files (the stored audio stays)."""
         self._closed = True
+        audiostore.STORE.pin(self, set())
         worker, self._worker = self._worker, None
         if worker is not None:
             worker.cancel()
