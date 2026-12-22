@@ -15,7 +15,6 @@ import logging
 import os
 import random
 import re
-import subprocess
 import threading
 import time
 from dataclasses import asdict, dataclass, field
@@ -26,7 +25,7 @@ import discord
 
 from .filters import NO_FILTERS, FilterSet, audio_options
 from .panel import fit
-from .player import BufferedOpusAudio, GuildPlayer
+from .player import DEVNULL, BufferedOpusAudio, GuildPlayer
 
 log = logging.getLogger(__name__)
 
@@ -399,7 +398,7 @@ class RadioAudio(BufferedOpusAudio):
                 f"-protocol_whitelist {PROTOCOLS}"
             ),
             options=audio_options(filters),
-            stderr=subprocess.DEVNULL,  # dead stations are expected; don't spam the log
+            stderr=DEVNULL,  # dead stations are expected; don't spam the log
         )
 
 
