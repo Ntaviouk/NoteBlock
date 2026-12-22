@@ -12,6 +12,7 @@ import logging
 import os
 import re
 import shutil
+import subprocess
 import tempfile
 import threading
 import time
@@ -25,6 +26,7 @@ from urllib.parse import parse_qs, urlparse
 import aiohttp
 import yt_dlp
 
+from . import ytmusic
 from .ttlcache import TTLCache
 
 if TYPE_CHECKING:
@@ -362,12 +364,60 @@ def ytdlp_cli_args(
 _COOKIE_LOCK = threading.Lock()
 
 
+# Idle ``YoutubeDL`` instances by option set. A new instance has to rebuild its extractors and
+# fetch YouTube's visitor data again; a reused one keeps its session (cookies, visitor data),
+# which on the phone host cut a lookup from 1.7 s to 1.0 s and made refused (403) stream URLs
+# rarer. An instance serves one thread at a time, so concurrent lookups each take their own.
+YDL_POOL_IDLE = 2  # idle instances kept per option set
+YDL_MAX_AGE = 30 * 60  # seconds an instance is reused before it is replaced (stale session)
+YDL_MAX_USES = 200
+_ydl_pool: dict[str, list[tuple[yt_dlp.YoutubeDL, float, int]]] = {}
+_ydl_pool_lock = threading.Lock()
+
+
+def _pool_key(opts: dict) -> str:
+    return json.dumps(opts, sort_keys=True, default=lambda o: f"{type(o).__name__}:{id(o)}")
+
+
 @contextlib.contextmanager
 def _ydl(opts: dict):
-    """A ``YoutubeDL`` for ``opts``, exclusive while it uses the shared cookie file."""
-    lock = _COOKIE_LOCK if opts.get("cookiefile") else contextlib.nullcontext()
-    with lock, yt_dlp.YoutubeDL(opts) as ydl:
+    """A ``YoutubeDL`` for ``opts``, exclusive while it uses the shared cookie file.
+
+    Without cookies the instance comes from (and goes back to) a pool; ``opts`` must be built from
+    JSON-like values and shared objects (the ``logger``) so equal option sets share instances.
+    """
+    if opts.get("cookiefile"):
+        with _COOKIE_LOCK, yt_dlp.YoutubeDL(opts) as ydl:  # saves the cookies when it closes
+            yield ydl
+        return
+    key = _pool_key(opts)
+    now = time.monotonic()
+    ydl, born, uses = None, now, 0
+    with _ydl_pool_lock:
+        idle = _ydl_pool.get(key, [])
+        while idle and ydl is None:
+            candidate, born, uses = idle.pop()
+            if now - born < YDL_MAX_AGE and uses < YDL_MAX_USES:
+                ydl = candidate
+            else:
+                candidate.close()
+    if ydl is None:
+        ydl, born, uses = yt_dlp.YoutubeDL(opts), now, 0
+    healthy = True
+    try:
         yield ydl
+    except yt_dlp.utils.DownloadError:
+        raise  # a failed lookup says nothing about the instance
+    except BaseException:
+        healthy = False
+        raise
+    finally:
+        with _ydl_pool_lock:
+            idle = _ydl_pool.setdefault(key, [])
+            if healthy and len(idle) < YDL_POOL_IDLE:
+                idle.append((ydl, born, uses + 1))
+            else:
+                ydl.close()
 
 
 def _ydl_opts(
@@ -414,6 +464,9 @@ class _SilentLogger:
         pass
 
     warning = error = debug
+
+
+_SILENT = _SilentLogger()  # one shared object: equal option sets then share pooled instances
 
 
 _LOOKUPS: TTLCache[dict] = TTLCache(LOOKUP_CACHE_SIZE)  # (query, plain) -> info of a video
@@ -511,7 +564,7 @@ async def _extract_uncached(
     def run(fast: bool) -> dict | None:
         opts = _ydl_opts(flat=flat, limit=limit, fast=fast, plain=plain)
         if quiet_errors:
-            opts["logger"] = _SilentLogger()
+            opts["logger"] = _SILENT
         with _ydl(opts) as ydl:
             return ydl.extract_info(query, download=False)
 
@@ -552,6 +605,15 @@ def is_youtube_link(text: str) -> bool:
     """Whether the user's input is a YouTube / YouTube Music URL."""
     text = text.strip().strip("<>")
     return bool(re.match(r"https?://", text, re.IGNORECASE)) and _host(text) in YOUTUBE_HOSTS
+
+
+def plays_from_youtube(query: str) -> bool:
+    """Whether the track(s) for this /play input will most likely be streamed from YouTube: a
+    YouTube or Spotify link, or a song name (SoundCloud links and others are not)."""
+    text = query.strip().strip("<>")
+    if not re.match(r"https?://", text, re.IGNORECASE):
+        return bool(text)
+    return _host(text) in YOUTUBE_HOSTS or _host(text) in SPOTIFY_HOSTS
 
 
 def is_youtube_query(query: str) -> bool:
@@ -634,6 +696,11 @@ class Track:
     status_message: discord.WebhookMessage | None = field(default=None, repr=False)
     # The lookup in progress, so concurrent resolve() calls (prefetch + playback) share one.
     _resolving: asyncio.Future | None = field(default=None, repr=False, compare=False)
+    # An FFmpeg started ahead for this track (see player.WarmFFmpeg); the player takes it over.
+    warm: object | None = field(default=None, repr=False, compare=False)
+    # The YouTube video that YouTube Music's search picked for this song (see ytmusic.py).
+    _match: ytmusic.Match | None = field(default=None, repr=False, compare=False)
+    _matched: bool = field(default=False, repr=False, compare=False)
 
     def apply_info(self, info: dict) -> None:
         self.stream_url = info.get("url")
@@ -675,14 +742,15 @@ class Track:
     async def retry_plain(self) -> None:
         """Look the track up again with yt-dlp's default clients and ``PLAIN_AUDIO_FORMAT``."""
         self.plain = True
-        self.stream_url = None
-        forget_lookup(self.query)
+        self.invalidate()
         await self.resolve()
 
     def invalidate(self) -> None:
         """The stream URL didn't work: forget it, and anything remembered about it."""
         self.stream_url = None
         forget_lookup(self.query)
+        if self._match is not None:
+            forget_lookup(self._match.url)
 
     async def _refresh(self) -> None:
         self.apply_info(await self._lookup())
@@ -703,8 +771,27 @@ class Track:
             return info
         return await self._extract_first()
 
+    async def _song_match(self) -> ytmusic.Match | None:
+        """The YouTube video YouTube Music lists for this (Spotify) song; searched once."""
+        if not self._matched:
+            self._matched = True
+            if self.search_terms and self.query.startswith("ytsearch") and self.name:
+                if self.artist or self.duration:  # a bare title is too ambiguous to trust
+                    self._match = await ytmusic.find_video(self.artist, self.name, self.duration)
+        return self._match
+
     async def _extract_first(self) -> dict:
-        info = await _extract(self.query, flat=False, plain=self.plain)
+        info = None
+        if match := await self._song_match():
+            try:
+                info = await _extract(match.url, flat=False, plain=self.plain)
+            except YouTubeBlockedError:
+                raise
+            except SourceError as e:  # fall back to the plain search below
+                log.info("Video %s for %r unusable (%s); searching", match.video_id, self.title, e)
+                self._match = None
+        if info is None:
+            info = await _extract(self.query, flat=False, plain=self.plain)
         if "entries" in info:
             entries = [e for e in info["entries"] if e]
             if not entries:
@@ -801,7 +888,16 @@ async def _resolve_ytdlp(url: str) -> list[Track]:
 
 
 async def _search_youtube(text: str) -> list[Track]:
-    info = await _extract(f"ytsearch1:{text}", flat=False)
+    info = None
+    if match := await ytmusic.find_text(text):
+        try:
+            info = {"entries": [await _extract(match.url, flat=False)]}
+        except YouTubeBlockedError:
+            raise
+        except SourceError as e:  # fall back to yt-dlp's own search
+            log.info("Video %s for %r unusable (%s); searching", match.video_id, text, e)
+    if info is None:
+        info = await _extract(f"ytsearch1:{text}", flat=False)
     entries = [e for e in info.get("entries", []) if e]
     if not entries:
         raise SourceError(f"Nothing found for “{text}”.")
@@ -1262,7 +1358,64 @@ class SpotifyResolver:
         return SpotifyResolver._parse_list_embed(page) if page else None
 
 
+# --------------------------------------------------------------------------- start-up warm-up
+
+PREWARM_VIDEO = "https://www.youtube.com/watch?v=jNQXAC9IVRw"  # the first YouTube video: tiny page
+
+
+async def prewarm(spotify: SpotifyResolver | None = None) -> None:
+    """Pay the one-time costs of the first track lookup in the background, after start-up.
+
+    The first extraction in a process imports YouTube's extractor and builds a ``YoutubeDL``, the
+    first one with yt-dlp's default clients starts the JavaScript runtime cold, and the first
+    YouTube Music search creates its client; FFmpeg's files and Spotify's token are cold too. That
+    made the first /play after a restart about 2 s slower. Every step is best effort.
+    """
+
+    async def step(name: str, work) -> None:
+        began = time.monotonic()
+        try:
+            await work
+        except Exception as e:  # a failed warm-up changes nothing: the real lookup tries again
+            log.debug("Warm-up of %s failed: %s", name, e)
+        else:
+            log.info("Warmed up %s in %.1fs", name, time.monotonic() - began)
+
+    def ffmpeg() -> None:
+        subprocess.run(
+            ["ffmpeg", "-version"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=30,
+            check=False,
+        )
+
+    async def youtube() -> None:
+        if youtube_blocked():
+            return
+        await step("the YouTube lookup", _extract(PREWARM_VIDEO, flat=False))
+        if uses_fast_clients():  # the fallback path: its JavaScript runtime starts cold otherwise
+            await step(
+                "the YouTube fallback lookup", _extract(PREWARM_VIDEO, flat=False, plain=True)
+            )
+
+    work = [
+        youtube(),
+        step("FFmpeg", asyncio.to_thread(ffmpeg)),
+        step("YouTube Music search", ytmusic.find_video("Rick Astley", "Never Gonna Give You Up")),
+    ]
+    if spotify is not None and spotify.sp is not None:
+        token = spotify.sp.auth_manager.get_access_token
+        work.append(step("the Spotify token", asyncio.to_thread(token, as_dict=False)))
+    await asyncio.gather(*work)
+
+
 # --------------------------------------------------------------------------- entry point
+
+
+async def _none() -> None:
+    return None
 
 
 def _host(url: str) -> str:
@@ -1278,8 +1431,20 @@ async def resolve(
         raise SourceError("Empty query.")
 
     if not re.match(r"https?://", query, re.IGNORECASE):
-        track = await spotify.search_track(query)
-        return TrackList([track] if track else await _search_text(query))
+        # Spotify names the song, YouTube Music finds its video: ask both at the same time.
+        track, video = await asyncio.gather(
+            spotify.search_track(query),
+            ytmusic.find_text(query) if not youtube_blocked() else _none(),
+        )
+        if track is None:
+            return TrackList(await _search_text(query))
+        if (
+            video is not None
+            and track.name
+            and ytmusic.agrees(video, track.artist, track.name, track.duration)
+        ):
+            track._match, track._matched = video, True  # no second search for this song
+        return TrackList([track])
 
     host = _host(query)
     if host in SPOTIFY_HOSTS:
