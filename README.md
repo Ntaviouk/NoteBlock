@@ -73,7 +73,7 @@
 
 ### The Now playing panel
 
-When a track starts, the bot posts one panel message: title (a link), artist, a progress bar with elapsed and total time (`LIVE` and the elapsed time when the length is unknown), the status (PAUSED, LOADING), the queue length and the next track. While a track plays the panel is edited every 10 seconds, and immediately on pause, resume, previous, seek and when tracks are added. All the bot's own text is plain ASCII, no emoji.
+When a track starts, the bot posts one panel message: title (a link), artist, a progress bar with elapsed and total time (`LIVE` and the elapsed time when the length is unknown), the status (PAUSED, LOADING), the queue length and the next track. While a track plays the panel is edited every second, and immediately on pause, resume, previous, seek and when tracks are added. All the bot's own text is plain ASCII, no emoji.
 
 A server picks one of four looks with [`/settings`](#settings); `compact` is the default.
 
@@ -242,7 +242,9 @@ Limits and behavior:
 │   ├── player.py             # Per-server queue and playback loop, idle timeout
 │   ├── radio.py              # Internet radio: Radio Browser client, stream source, radio session
 │   ├── radio_ui.py           # Radio panel: dropdown, search form, buttons
-│   └── sources.py            # Query resolution: yt-dlp, Spotify, text search
+│   ├── sources.py            # Query resolution: yt-dlp, Spotify, text search
+│   └── ytmusic.py            # YouTube Music search: the right video for a song (ytmusicapi)
+├── tools/                    # Profiling on the host: nbperf.py (start-up timings), nbsearch.py (song matching)
 ├── .github/workflows/
 │   └── deploy.yml            # CI/CD: checks, then (after approval) publish the production branch
 ├── deploy/phone/             # Android/Termux hosting: bootstrap, updater, services, `noteblock` CLI
@@ -265,7 +267,7 @@ Limits and behavior:
 
 On a phone, the [bootstrap](#install) installs all of this inside Termux.
 
-Python dependencies (`requirements.txt`): `discord.py[voice]`, `davey` (pinned, see [Troubleshooting](#troubleshooting)), `yt-dlp[default]`, `bgutil-ytdlp-pot-provider` (pinned), `spotipy`, `aiohttp`, `python-dotenv`.
+Python dependencies (`requirements.txt`): `discord.py[voice]`, `davey` (pinned, see [Troubleshooting](#troubleshooting)), `yt-dlp[default]`, `bgutil-ytdlp-pot-provider` (pinned), `spotipy`, `ytmusicapi` (pinned), `aiohttp`, `python-dotenv`.
 
 ## Getting started
 
@@ -322,7 +324,8 @@ The bot reads its configuration from environment variables. For local runs they 
 | `POT_PROVIDER_URL` | No | Base URL of the PO token provider. Set to `http://127.0.0.1:4416` in the Docker image, where the provider is started automatically; empty (the default when running locally) means yt-dlp's own defaults. See [YouTube PO tokens](#youtube-po-tokens). |
 | `YTDLP_PLAYER_CLIENTS` | No | Comma-separated YouTube player clients (`default` = yt-dlp's own choice for the session). With `POT_PROVIDER_URL` set the default is `default,mweb`. Without a provider and without cookies the default is `visionos`, which skips yt-dlp's JavaScript challenge and halves lookup time (on failure the lookup is retried with yt-dlp's defaults); set `default` to turn that off. |
 | `NOTEBLOCK_DATA_DIR` | No | Where the per-server settings (`settings.json`) are kept (default `~/.local/share/noteblock`). |
-| `AUDIO_CACHE_MB` | No | Disk space for the per-server audio cache (default 200, `0` turns it off). The previous, current and next track are kept as files in the temp directory so `/skip` and going back start instantly; the files are deleted when the bot leaves the channel and at startup. |
+| `AUDIO_CACHE_MB` | No | Disk space for the per-server audio cache (default 200, `0` turns it off). The previous, current and next two tracks are kept as files in the temp directory so `/skip` and going back start instantly; the files are deleted when the bot leaves the channel and at startup. |
+| `NOTEBLOCK_YTMUSIC` | No | `0` turns off the YouTube Music search that finds the video of a Spotify track or song name (the bot then uses yt-dlp's `ytsearch1:` as before). On by default; after three failures in a row it pauses itself for five minutes. |
 
 Global slash command sync can take up to an hour. If `DEV_GUILD_ID` is set, commands are synced to that server immediately. This is convenient during development, but the commands are then registered only on that server. Leave the variable empty in production.
 
