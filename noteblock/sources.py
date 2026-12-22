@@ -20,6 +20,7 @@ import threading
 import time
 import urllib.request
 import uuid
+import weakref
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Literal
@@ -694,6 +695,8 @@ def _remember(query: str, plain: bool, info: dict, *, flat: bool) -> None:
 
 
 _INFLIGHT: dict[tuple, asyncio.Future] = {}  # extractions running now: callers share them
+# the ones a speculative lookup started (they never use the cookies, see _extract)
+_BACKGROUND_TASKS: weakref.WeakSet[asyncio.Future] = weakref.WeakSet()
 
 
 def _inflight_done(key: tuple, task: asyncio.Future) -> None:
@@ -730,7 +733,19 @@ async def _extract(
             _extract_new(query, flat=flat, limit=limit, quiet_errors=quiet_errors, plain=plain)
         )
         task.add_done_callback(functools.partial(_inflight_done, key))
-    return await asyncio.shield(task)  # a caller that gives up doesn't abort the others
+        if _BACKGROUND.get():
+            _BACKGROUND_TASKS.add(task)
+    try:
+        return await asyncio.shield(task)  # a caller that gives up doesn't abort the others
+    except YouTubeSignInError:
+        # A speculative extraction (autocomplete, look-ahead) was joined by the user's request: it
+        # never tried the cookies, so the user's request gets that one try now.
+        if _BACKGROUND.get() or task not in _BACKGROUND_TASKS:
+            raise
+        info = await _cookie_retry_joined(query, flat=flat, plain=plain, quiet_errors=quiet_errors)
+        if info is None:
+            raise
+        return info
 
 
 async def _extract_new(
@@ -824,6 +839,32 @@ def _as_result(query: str, info: dict) -> dict:
     return {"entries": [info]} if query.startswith("ytsearch") else info
 
 
+async def _cookie_retry_joined(
+    query: str, *, flat: bool, plain: bool, quiet_errors: bool
+) -> dict | None:
+    """The cookie retry for a user's request that joined a speculative extraction which got a
+    sign-in check (the extraction itself never uses cookies). None if there is nothing to retry
+    (cookies off, not a single video) or it failed too; then the caller raises the sign-in error.
+    """
+    video_id = youtube_video_id(query)
+    if video_id is None and not flat and query.startswith("ytsearch1:"):
+        video_id = _SEARCH_MAP.get(query)
+    if not video_id or not cookie_fallback_enabled():
+        return None
+    result = await _cookie_extract(video_id, plain=plain, quiet_errors=quiet_errors)
+    if result:
+        info = _as_result(query, result)
+        _remember(query, plain, info, flat=flat)
+        return info
+    _SIGNIN_BY_BACKGROUND.pop(video_id)
+    if result is False:  # over the hourly limit: this video only, never the breaker
+        _SIGNIN_VIDEOS.put(video_id, True, SIGNIN_VIDEO_TTL)
+        return None
+    if _note_signin(video_id, confirmed=False):  # failed with the cookies too: a real sign-in check
+        raise YouTubeBlockedError
+    return None
+
+
 async def _extract_uncached(
     query: str,
     *,
@@ -845,7 +886,10 @@ async def _extract_uncached(
     video_id = youtube_video_id(query) if youtube else None
     # Cookies are for a user's request for a video that asked for a sign-in; speculative lookups
     # (autocomplete, look-ahead, warm-up) never use them, only what was resolved with them.
-    may_use_cookies = not flat and not _BACKGROUND.get() and cookie_fallback_enabled()
+    # A flat lookup of a single video link (what /play does first) is that video's extraction.
+    may_use_cookies = (
+        (not flat or video_id is not None) and not _BACKGROUND.get() and cookie_fallback_enabled()
+    )
     cookies_tried = False
     if video_id and (
         needs_cookies(video_id) or (_SIGNIN_BY_BACKGROUND.get(video_id) and may_use_cookies)

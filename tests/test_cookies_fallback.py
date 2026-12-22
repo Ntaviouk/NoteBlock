@@ -1,5 +1,6 @@
 """Account cookies are used only for videos that ask for a sign-in (YTDLP_COOKIES_MODE)."""
 
+import asyncio
 import contextlib
 import os
 import tempfile
@@ -136,6 +137,66 @@ class CookieFallbackTest(unittest.IsolatedAsyncioTestCase):
         with sources.background_lookups():  # a cookie-resolved result is reused as is
             await sources._extract(watch(AGE), flat=False)
         self.assertEqual(self.calls, [])
+
+    async def start_background(self, video: str) -> asyncio.Future:
+        """A speculative (autocomplete) lookup of /play's first step, still running."""
+        with sources.background_lookups():
+            speculative = asyncio.ensure_future(sources._extract(watch(video), flat=True))
+        await asyncio.sleep(0)  # it has started its extraction
+        return speculative
+
+    async def test_user_joining_a_background_lookup_gets_the_cookie_retry(self):
+        speculative = await self.start_background(AGE)
+        info = await sources._extract(watch(AGE), flat=True)  # /play joins the shared extraction
+        self.assertEqual(info["id"], AGE)
+        with self.assertRaises(sources.YouTubeSignInError):  # the guess itself never uses cookies
+            await speculative
+        self.assertEqual(self.calls, [(AGE, False), (AGE, True)])
+        self.assertTrue(sources.needs_cookies(AGE))
+        self.assertFalse(sources.youtube_blocked())
+        self.assertEqual(sources._signin_seen, {})
+        self.assertIsNone(sources._SIGNIN_VIDEOS.get(AGE))
+        self.assertIsNone(sources._SIGNIN_BY_BACKGROUND.get(AGE))
+        self.calls.clear()
+        self.assertEqual((await sources._extract(watch(AGE), flat=True))["id"], AGE)
+        self.assertEqual(self.calls, [])  # remembered
+
+    async def test_user_after_a_failed_prefetch_gets_the_cookie_retry(self):
+        self.assertFalse(await sources.prefetch(watch(AGE), None, None))
+        self.assertIsNotNone(sources._SIGNIN_VIDEOS.get(AGE))  # the guess left a negative entry
+        self.assertEqual(self.calls, [(AGE, False)])
+        info = await sources._extract(watch(AGE), flat=True)  # ... which never blocks /play
+        self.assertEqual(info["id"], AGE)
+        self.assertEqual(self.calls, [(AGE, False), (AGE, True)])
+        self.assertIsNone(sources._SIGNIN_VIDEOS.get(AGE))
+
+    async def test_joined_retry_that_fails_too_skips_the_video(self):
+        speculative = await self.start_background(DEAD)
+        with self.assertRaises(sources.YouTubeSignInError):
+            await sources._extract(watch(DEAD), flat=True)
+        with self.assertRaises(sources.YouTubeSignInError):
+            await speculative
+        self.assertEqual(self.calls, [(DEAD, False), (DEAD, True)])  # one cookie try, no more
+        self.assertFalse(sources.needs_cookies(DEAD))
+        self.assertFalse(sources.youtube_blocked())  # a single video never opens the breaker
+        self.assertIsNotNone(sources._SIGNIN_VIDEOS.get(DEAD))
+
+    async def test_joined_retry_respects_the_rate_limit_and_mode(self):
+        os.environ["YTDLP_COOKIES_MAX_PER_HOUR"] = "0"
+        speculative = await self.start_background(AGE)
+        with self.assertRaises(sources.YouTubeSignInError):
+            await sources._extract(watch(AGE), flat=True)
+        with self.assertRaises(sources.YouTubeSignInError):
+            await speculative
+        self.assertEqual(self.calls, [(AGE, False)])
+        os.environ["YTDLP_COOKIES_MAX_PER_HOUR"] = ""
+        os.environ["YTDLP_COOKIES_MODE"] = "off"
+        speculative = await self.start_background(AGE2)
+        with self.assertRaises(sources.YouTubeSignInError):
+            await sources._extract(watch(AGE2), flat=True)
+        with self.assertRaises(sources.YouTubeSignInError):
+            await speculative
+        self.assertEqual(self.calls[1:], [(AGE2, False)])
 
     async def test_rate_limit(self):
         os.environ["YTDLP_COOKIES_MAX_PER_HOUR"] = "1"
