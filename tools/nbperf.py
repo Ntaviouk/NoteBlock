@@ -39,7 +39,7 @@ SPOTIFY_TRACK = "https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT"
 SPOTIFY_QUERY = "Radiohead Creep"
 SPOTIFY_PLAYLIST = "https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M"
 SPOTIFY_ALBUM = "https://open.spotify.com/album/4aawyAB9vmqN3uQ7FjRGTy"
-WARMUP = "https://www.youtube.com/watch?v=jNQXAC9IVRw"
+WARMUP = "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
 MULTI_URLS = [
     f"https://www.youtube.com/watch?v={v}"
     for v in (

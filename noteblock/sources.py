@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
+import contextvars
 import functools
 import html
 import json
@@ -142,6 +143,67 @@ def youtube_blocked_until() -> float:
 def youtube_blocked() -> bool:
     """Whether a recent bot check has put YouTube on hold (the circuit breaker is open)."""
     return time.monotonic() < _youtube_blocked_until
+
+
+YOUTUBE_SIGNIN_MESSAGE = "YouTube wants a sign-in for this video; skipping it."
+SIGNIN_VIDEO_TTL = 30 * 60  # a video that asked for a sign-in is not asked for again this long
+SIGNIN_WINDOW = 5 * 60  # sign-ins on this many different videos within it open the breaker
+SIGNIN_VIDEOS_TO_BLOCK = 2
+_SIGNIN_VIDEOS: TTLCache[bool] = TTLCache(256)  # video id -> True: asked for a sign-in recently
+_signin_seen: dict[str, float] = {}  # video id -> time.monotonic() of its latest sign-in check
+_BACKGROUND: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "noteblock_background_lookup", default=False
+)
+
+
+class YouTubeSignInError(SourceError):
+    """YouTube wants a sign-in for this one video; other videos are not affected."""
+
+    def __init__(self, message: str = YOUTUBE_SIGNIN_MESSAGE) -> None:
+        super().__init__(message)
+
+
+@contextlib.contextmanager
+def background_lookups():
+    """Mark the extractions started inside as speculative (warm-up, autocomplete, lookahead):
+    a sign-in check answering them is remembered for that video but never opens the breaker."""
+    token = _BACKGROUND.set(True)
+    try:
+        yield
+    finally:
+        _BACKGROUND.reset(token)
+
+
+def _note_signin(video_id: str, *, confirmed: bool) -> bool:
+    """Record a sign-in check on ``video_id``; True if it opened the breaker.
+
+    The breaker opens when the check is ``confirmed`` (the default clients got it too) or when
+    sign-ins on at least ``SIGNIN_VIDEOS_TO_BLOCK`` different videos fall within
+    ``SIGNIN_WINDOW``. Background lookups only update the per-video negative cache.
+    """
+    _SIGNIN_VIDEOS.put(video_id, True, SIGNIN_VIDEO_TTL)
+    if _BACKGROUND.get():
+        log.info("YouTube asked for a sign-in on video %s (background lookup)", video_id)
+        return False
+    with _block_lock:
+        now = time.monotonic()
+        for seen, when in list(_signin_seen.items()):
+            if now - when > SIGNIN_WINDOW:
+                del _signin_seen[seen]
+        _signin_seen[video_id] = now
+        distinct = len(_signin_seen)
+    if confirmed or distinct >= SIGNIN_VIDEOS_TO_BLOCK:
+        _block_youtube(video_id)
+        return True
+    log.info("YouTube asked for a sign-in on video %s; skipping only that video", video_id)
+    return False
+
+
+def reset_signin_state() -> None:
+    """Forget the sign-in bookkeeping (tests)."""
+    _SIGNIN_VIDEOS.clear()
+    with _block_lock:
+        _signin_seen.clear()
 
 
 def _block_youtube(video_id: str) -> None:
@@ -594,7 +656,7 @@ async def _extract_new(
             info = await _extract(
                 f"https://www.youtube.com/watch?v={video_id}", flat=False, plain=plain
             )
-        except YouTubeBlockedError:
+        except (YouTubeBlockedError, YouTubeSignInError):
             raise
         except SourceError as e:
             log.info("Remembered result of %r no longer works (%s); searching again", query, e)
@@ -625,33 +687,38 @@ async def _extract_uncached(
         with _ydl(opts) as ydl:
             return ydl.extract_info(query, download=False)
 
-    if youtube_blocked() and is_youtube_query(query):
+    youtube = is_youtube_query(query)
+    if youtube and youtube_blocked():
         raise YouTubeBlockedError
+    if youtube and (video_id := youtube_video_id(query)) and _SIGNIN_VIDEOS.get(video_id):
+        raise YouTubeSignInError
+    retried = False
     try:
         try:
             info = await asyncio.to_thread(run, not plain)
         except yt_dlp.utils.DownloadError as e:
-            # The fast client can't play everything (age limits, some regions): try yt-dlp's own
-            # choice before giving up. A bot check is final either way.
-            if plain or not (is_youtube_query(query) and uses_fast_clients()):
-                raise
-            if BOT_CHECK_RE.search(str(e)):
+            # The fast client can't play everything (age limits, some regions, a per-video
+            # sign-in check): try yt-dlp's own choice before giving up.
+            if plain or not (youtube and uses_fast_clients()):
                 raise
             log.info(
                 "Fast player client failed for %r (%s); retrying with the defaults",
                 query,
                 _short_error(e),
             )
+            retried = True
             info = await asyncio.to_thread(run, False)
     except yt_dlp.utils.DownloadError as e:
         msg = _short_error(e)
-        if is_youtube_query(query):
+        if youtube:
             # yt-dlp's own warnings are silenced; explain a likely cause of the failure instead.
             await asyncio.to_thread(check_pot_provider, quiet=True)
         if BOT_CHECK_RE.search(msg):
-            video = YOUTUBE_ERROR_ID_RE.search(msg)
-            _block_youtube(video.group(1) if video else "?")
-            raise YouTubeBlockedError from e
+            found = YOUTUBE_ERROR_ID_RE.search(msg)
+            video_id = found.group(1) if found else youtube_video_id(query) or query
+            if _note_signin(video_id, confirmed=retried):
+                raise YouTubeBlockedError from e
+            raise YouTubeSignInError from e
         raise SourceError(f"Couldn't fetch the track: {msg}") from e
     if not info:
         raise SourceError("Nothing found.")
@@ -840,9 +907,9 @@ class Track:
             if not youtube_blocked():
                 try:
                     return await self._extract_first()
-                except YouTubeBlockedError:
+                except (YouTubeBlockedError, YouTubeSignInError):
                     pass
-            log.info("YouTube is blocked; searching SoundCloud for %r", self.search_terms)
+            log.info("YouTube is unavailable; searching SoundCloud for %r", self.search_terms)
             info = await _soundcloud_fallback(self.search_terms, self.duration, self.title)
             # Keep webpage_url (e.g. the Spotify link); later resolves go straight to the track.
             self.query = info.get("webpage_url") or self.query
@@ -996,18 +1063,19 @@ async def prefetch(query: str, spotify: SpotifyResolver, session: aiohttp.Client
         return False
     host = _host(query)
     try:
-        if host in YOUTUBE_HOSTS and (video := youtube_video_id(query)):
-            if audiostore.STORE.has(audiostore.youtube_key(video)):
+        with background_lookups():  # a sign-in answering a guess must not open the breaker
+            if host in YOUTUBE_HOSTS and (video := youtube_video_id(query)):
+                if audiostore.STORE.has(audiostore.youtube_key(video)):
+                    return True
+                if youtube_blocked():
+                    return False
+                await _extract(query, flat=True)  # what /play does with this link
                 return True
-            if youtube_blocked():
-                return False
-            await _extract(query, flat=True)  # what /play does with this link
-            return True
-        if host in SPOTIFY_HOSTS and not youtube_blocked():
-            tracks = await spotify.resolve(query, session)
-            if len(tracks) == 1 and tracks.artist is None and not tracks[0].stored:
-                await tracks[0].resolve()
-                return True
+            if host in SPOTIFY_HOSTS and not youtube_blocked():
+                tracks = await spotify.resolve(query, session)
+                if len(tracks) == 1 and tracks.artist is None and not tracks[0].stored:
+                    await tracks[0].resolve()
+                    return True
     except (SourceError, aiohttp.ClientError, TimeoutError, OSError) as e:
         log.debug("Prefetch of %r failed: %s", query, e)
     return False
@@ -1114,7 +1182,7 @@ async def _search_text(text: str) -> list[Track]:
     if not youtube_blocked():
         try:
             return await _search_youtube(text)
-        except YouTubeBlockedError:
+        except (YouTubeBlockedError, YouTubeSignInError):
             pass
     info = await _soundcloud_fallback(text, None, text)
     track = Track(title=info.get("title") or text, query=info.get("webpage_url") or text)
@@ -1585,7 +1653,8 @@ class SpotifyResolver:
 
 # --------------------------------------------------------------------------- start-up warm-up
 
-PREWARM_VIDEO = "https://www.youtube.com/watch?v=jNQXAC9IVRw"  # the first YouTube video: tiny page
+# A well-known music video (not "Me at the zoo": YouTube puts a sign-in check on that one).
+PREWARM_VIDEO = "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
 
 
 async def prewarm(spotify: SpotifyResolver | None = None) -> None:
@@ -1602,7 +1671,7 @@ async def prewarm(spotify: SpotifyResolver | None = None) -> None:
         try:
             await work
         except Exception as e:  # a failed warm-up changes nothing: the real lookup tries again
-            log.debug("Warm-up of %s failed: %s", name, e)
+            log.info("Warm-up of %s failed: %s", name, e)
         else:
             log.info("Warmed up %s in %.1fs", name, time.monotonic() - began)
 
@@ -1619,11 +1688,13 @@ async def prewarm(spotify: SpotifyResolver | None = None) -> None:
     async def youtube() -> None:
         if youtube_blocked():
             return
-        await step("the YouTube lookup", _extract(PREWARM_VIDEO, flat=False))
-        if uses_fast_clients():  # the fallback path: its JavaScript runtime starts cold otherwise
-            await step(
-                "the YouTube fallback lookup", _extract(PREWARM_VIDEO, flat=False, plain=True)
-            )
+        with background_lookups():  # whatever YouTube answers must never open the breaker
+            await step("the YouTube lookup", _extract(PREWARM_VIDEO, flat=False))
+            if uses_fast_clients():  # the fallback path: its JavaScript runtime starts cold
+                await step(
+                    "the YouTube fallback lookup",
+                    _extract(PREWARM_VIDEO, flat=False, plain=True),
+                )
 
     work = [
         youtube(),

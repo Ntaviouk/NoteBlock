@@ -29,6 +29,8 @@ from .sources import (
     SourceError,
     Track,
     YouTubeBlockedError,
+    YouTubeSignInError,
+    background_lookups,
     fast_refused,
     is_youtube_query,
     note_fast_refused,
@@ -978,7 +980,8 @@ class GuildPlayer:
         try:
             async with self._lookup_gate:
                 await self._wait_idle()
-                await track.resolve()
+                with background_lookups():  # a guess ahead of time must not open the breaker
+                    await track.resolve()
         except Exception as e:  # playback retries it when the track's turn comes
             log.debug("Prefetch of %s failed: %s", track.query, e)
 
@@ -1402,6 +1405,9 @@ class GuildPlayer:
                 if track.status_message or until != self._blocked_notice:
                     self._blocked_notice = until
                     await self._announce(track, f"{e}", None)
+                continue
+            except YouTubeSignInError as e:  # only this video; the queue plays on
+                await self._announce(track, f"{e}", None)
                 continue
             except SourceError as e:
                 await self._announce(track, f"{e} Skipping.", None)
