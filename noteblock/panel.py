@@ -38,7 +38,13 @@ if TYPE_CHECKING:
 
 log = logging.getLogger(__name__)
 
-PANEL_INTERVAL = 1.0  # seconds between progress edits of the live panel
+PANEL_INTERVAL = 1.0  # nominal seconds between progress edits (and the shortest 429 back-off)
+MIN_EDIT_GAP = 0.9  # wall seconds between two edits of one panel, whatever the schedule says
+PAUSED_POLL = 1.0  # seconds between checks (for changes other than the clock) while paused
+GAP_FLOOR = MIN_EDIT_GAP - 0.05  # what refresh() enforces (a wake-up may come a little early)
+LATENCY_START = 0.25  # first guess of the seconds a message.edit takes to show up
+LATENCY_MIN, LATENCY_MAX = 0.05, 1.0
+LATENCY_ALPHA = 0.3  # weight of the newest measurement in the latency average
 MARKER_DRIFT = 2  # seconds a countdown timestamp may drift before the panel adopts a new one
 DEFAULT_BACKOFF = 10.0  # seconds of no edits after a rate-limit answer without retry_after
 NO_MENTIONS = discord.AllowedMentions.none()  # a title can't ping anybody
@@ -65,6 +71,32 @@ def button_labels(labels: str, kind: str, *, paused: bool) -> tuple[str, str, st
     """(previous, pause/resume, next, stop) button labels."""
     prev, pause, resume, nxt, stop = LABELS.get((labels, kind), LABELS[("text", kind)])
     return prev, resume if paused else pause, nxt, stop
+
+
+def update_latency(old: float, sample: float) -> float:
+    """Exponential moving average of the edit round-trip time, kept within its limits."""
+    value = old + LATENCY_ALPHA * (sample - old)
+    return min(max(value, LATENCY_MIN), LATENCY_MAX)
+
+
+def next_tick(
+    position: float, speed: float, latency: float, since_last: float | None
+) -> tuple[int, float]:
+    """(second to show, seconds to sleep before editing) for the next live-clock edit.
+
+    ``position`` is in source seconds, ``speed`` the source seconds per wall second. The edit is
+    timed so the message lands as the playback position crosses a whole second: sleep until the
+    boundary minus ``latency``. ``since_last`` (wall seconds since the previous edit, None if
+    none) keeps edits MIN_EDIT_GAP apart: boundaries that would come too soon are skipped (fast
+    filters pass several source seconds per wall second).
+    """
+    speed = speed if speed > 0 else 1.0
+    boundary = int(position) + 1
+    while True:
+        delay = (boundary - position) / speed - latency
+        if since_last is None or delay >= MIN_EDIT_GAP - since_last:
+            return boundary, max(delay, 0.0)
+        boundary += 1
 
 
 def _retry_after(error: discord.HTTPException) -> float:
@@ -113,6 +145,9 @@ class Panel:
         self._redraw: asyncio.Task | None = None  # the forced redraw in flight (request_refresh)
         self._redraw_again = False
         self._quiet_until = 0.0  # monotonic time before which timed refreshes are skipped
+        self._latency = LATENCY_START  # average seconds a message.edit takes
+        self._last_edit: float | None = None  # monotonic time the last edit started
+        self._at: int | None = None  # the whole second the scheduled edit in flight shows
         self._show_view(self.state())
 
     @property
@@ -123,7 +158,7 @@ class Panel:
         player, track = self.player, self.track
         live = self.active and player.current is track
         paused = live and player.is_paused()
-        position = player.position if live else self._frozen
+        position = self._shown(player.position, live and not paused) if live else self._frozen
         if status is None:
             status = "PAUSED" if paused else "PLAYING"
         title, subtitle = track_labels(
@@ -161,6 +196,21 @@ class Panel:
             requester_name=track.requester_name,
             ends_at=ends_at,
         )
+
+    def _shown(self, position: float, ticking: bool) -> float:
+        """The position to draw: the whole second a scheduled edit was timed for (the edit is sent
+        a little before the playback reaches it), unless the playback moved elsewhere (seek)."""
+        at = self._at
+        if ticking and at is not None and at - 1 < position < at + 1:
+            return float(at)
+        return position
+
+    def _raw_position(self) -> float:
+        """Playback position in source seconds right now (what the clock is scheduled by)."""
+        return self.player.position
+
+    def _speed(self) -> float:
+        return getattr(getattr(self.player, "filters", None), "speed", 1.0) or 1.0
 
     def _stable(self, raw: float) -> int:
         """``raw`` as whole seconds, but the previous value while it is within MARKER_DRIFT of it,
@@ -219,22 +269,40 @@ class Panel:
         return (self.settings.style, self.settings.labels, self.payload(state).key(), state.paused)
 
     async def _run(self) -> None:
+        """Edit the clock once per displayed second, timed to land as the second changes."""
         while self.active:
-            await asyncio.sleep(PANEL_INTERVAL)
+            if self.player.is_paused():  # the clock is frozen: only other changes need an edit
+                await asyncio.sleep(PAUSED_POLL)
+                if self.active:
+                    await self.refresh()
+                continue
+            since = None if self._last_edit is None else time.monotonic() - self._last_edit
+            at, delay = next_tick(self._raw_position(), self._speed(), self._latency, since)
+            await asyncio.sleep(delay)
             if self.active:
-                await self.refresh()
+                await self.refresh(at=at)
 
-    async def refresh(self, *, force: bool = False) -> None:
-        """Edit the message if what it shows changed (or ``force``)."""
+    async def refresh(self, *, force: bool = False, at: int | None = None) -> None:
+        """Edit the message if what it shows changed (or ``force``).
+
+        ``at`` is the whole second the playback clock is meant to show (see :func:`next_tick`).
+        """
         async with self._lock:
             if not self.active or self.message is None:
                 return
-            state = self.state()
+            self._at = at
+            try:
+                state = self.state()
+            finally:
+                self._at = None
             key = self._key_of(state)
             if key == self._key and not force:
                 return
-            if not force and time.monotonic() < self._quiet_until:
+            now = time.monotonic()
+            if not force and now < self._quiet_until:
                 return  # rate limited a moment ago: skip this tick
+            if not force and self._last_edit is not None and now - self._last_edit < GAP_FLOOR:
+                return  # edited a moment ago: the next scheduled tick will catch up
             self._show_view(state)
             try:
                 await self.message.edit(**self.fields(self.payload(state)), view=self.view)
@@ -249,6 +317,9 @@ class Panel:
                 self.stop_updates()
                 self.player.forget_panel(self)
                 return
+            done = time.monotonic()
+            self._latency = update_latency(self._latency, done - now)
+            self._last_edit = now
             self._key = key
 
     def request_refresh(self) -> None:

@@ -72,6 +72,9 @@ class RadioPanel(Panel):
     def _new_view(self) -> discord.ui.View:
         return RadioControls()
 
+    def _raw_position(self) -> float:
+        return self.session.elapsed
+
     def state(self, status: str | None = None, *, final: bool = False) -> PanelState:
         session = self.session
         live = self.active and session.running
@@ -92,7 +95,7 @@ class RadioPanel(Panel):
         return PanelState(
             title=station.name if station else "Tuning in...",
             subtitle=" | ".join(x for x in (place, station.format if station else "") if x),
-            position=session.elapsed if live else self._frozen,
+            position=self._shown(session.elapsed, live and not paused) if live else self._frozen,
             duration=None,
             status=status,
             show_next=False,
