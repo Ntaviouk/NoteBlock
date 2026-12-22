@@ -99,8 +99,15 @@ class BufferedOpusAudio(discord.FFmpegOpusAudio):
                 target=self._read_ahead, daemon=True, name=f"noteblock-readahead:{id(self):#x}"
             )
             self._reader.start()
-        self._ready.wait(self.prebuffer_timeout)
+        deadline = time.monotonic() + self.prebuffer_timeout
+        while not self._ready.wait(0.1):
+            if self._failed() or time.monotonic() >= deadline:
+                break
         return self._packets > 0
+
+    def _failed(self) -> bool:
+        """Whether the source is known to have no audio coming (don't wait for the timeout)."""
+        return False
 
     def _put(self, data: bytes) -> bool:
         while not self._closing.is_set():
@@ -217,6 +224,9 @@ class HttpAudio(BufferedOpusAudio):
             stream.close()
             raise
 
+    def _failed(self) -> bool:
+        return self.http.error is not None and not self._packets
+
     def cleanup(self) -> None:
         self.http.close()  # first: it wakes the thread that feeds FFmpeg
         super().cleanup()
@@ -269,6 +279,9 @@ def direct_source(
         not_before=time.time() + wait if wait else 0.0,
         size=size if isinstance(size, int) and size > 0 else None,
     )
+    if not wait:
+        # Learn about a refused URL (HTTP 403) before FFmpeg is started, not from its exit code.
+        stream.open()
     return HttpAudio(
         stream,
         wait=wait,
@@ -857,6 +870,7 @@ class GuildPlayer:
         """Stream ``track``: straight from its URL when its format allows, else (or if that fails
         for any reason) through a yt-dlp process."""
         bitrate = self._bitrate(vc)
+        refused = False
         for attempt in (1, 2):  # the second one only after a refused URL was looked up again
             if not direct_kind(track.info):
                 break
@@ -878,16 +892,20 @@ class GuildPlayer:
                 refused = getattr(error, "status", None) in (401, 403, 404, 410)
             except Exception as e:
                 problem = e
+                refused = getattr(e, "status", None) in (401, 403, 404, 410)
             log.warning("Direct stream of %r failed (%s)", track.title, problem)
             if timings is not None:
                 timings.mark("direct failed")
-            if refused and attempt == 2:
-                return None  # refused again: yt-dlp would be refused too (the caller looks again)
-            if not refused:
+            if not refused or attempt == 2:
                 break
-            track.invalidate()  # a refused URL: look the track up again, don't reuse it
+            # A refused URL: look the track up again with yt-dlp's default clients (a different
+            # client gives a different URL), don't reuse the refused one.
+            track.invalidate()
             try:
-                await track.resolve()
+                if track.plain:
+                    await track.resolve()
+                else:
+                    await track.retry_plain()
             except Exception as e:
                 log.warning("Looking %r up again failed: %s", track.title, e)
                 break
@@ -897,7 +915,7 @@ class GuildPlayer:
         source = await asyncio.to_thread(
             YTDLPAudio,
             track.source_url or track.query,
-            info=track.info,
+            info=None if refused else track.info,  # refused URLs: let yt-dlp extract its own
             plain=track.plain,
             copy=track.acodec == "opus",
             bitrate=bitrate,

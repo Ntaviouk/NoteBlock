@@ -32,7 +32,9 @@ BLOCK_SIZE = 64 * 1024  # bytes handed from the network thread to the reader at 
 QUEUE_BLOCKS = 32  # blocks (2 MB) the network thread may run ahead of the reader
 SOCKET_TIMEOUT = 15.0
 MAX_FAILURES = 3  # consecutive failed requests before a stream gives up
-REFUSED_ATTEMPTS = 4  # requests (0.4 s, 0.8 s, ... apart) before an HTTP 403 is believed
+REFUSED_DELAYS = (0.2, 0.5)  # pauses before the retries of an HTTP 401/403; then it is believed
+REFUSED_BUDGET = 1.5  # seconds after the first refusal in which those retries must be over
+OPEN_TIMEOUT = 15.0  # seconds open() waits for the first response
 MAX_REDIRECTS = 3
 MAX_START_WAIT = 120.0  # never wait longer than this for "available_at"
 
@@ -130,7 +132,7 @@ class HttpStream:
         self._left = b""
         self._eof = False
         self._conn: http.client.HTTPConnection | None = None
-        self._origin = ""  # scheme://host of the connection
+        self._opened = threading.Event()  # first response accepted, or the stream failed/ended
 
     # ------------------------------------------------------------------ consumer side
 
@@ -141,6 +143,21 @@ class HttpStream:
                 target=self._run, daemon=True, name=f"noteblock-http:{id(self):#x}"
             )
             self._thread.start()
+
+    def open(self, timeout: float = OPEN_TIMEOUT) -> None:
+        """Start fetching and wait until the first response is accepted (status 2xx).
+
+        Raises ``StreamError`` as soon as the server refuses (after the short 403 retries) or the
+        request fails, and ``TimeoutError`` if nothing arrived within ``timeout``. The stream is
+        closed when it raises. Blocking: run it off the event loop.
+        """
+        self.start()
+        if not self._opened.wait(timeout):
+            self.close()
+            raise TimeoutError("no response")
+        if self.error is not None:
+            self.close()
+            raise self.error
 
     def read(self, size: int = BLOCK_SIZE, timeout: float | None = None) -> bytes:
         """Up to ``size`` bytes; ``b""`` at the end or on failure. With ``timeout`` raises
@@ -199,11 +216,14 @@ class HttpStream:
         except Exception as e:  # never leave a reader waiting for a thread that died
             self.error = StreamError(f"{type(e).__name__}: {e}")
         finally:
+            self._opened.set()
             self._drop_connection()
             self._put(None)
 
     def _fetch_all(self) -> None:
         failures = 0
+        refusals = 0
+        refused_since = 0.0
         redirects = 0
         while not self._cancel.is_set():
             if self.total is not None and self._pos >= self.total:
@@ -224,12 +244,15 @@ class HttpStream:
                 # googlevideo now and then answers 403 to a request that works a moment later
                 if e.status not in (401, 403) or self._cancel.is_set():
                     raise
-                failures += 1
-                if failures >= REFUSED_ATTEMPTS:
+                now = time.monotonic()
+                refused_since = refused_since or now
+                if refusals >= len(REFUSED_DELAYS) or now - refused_since > REFUSED_BUDGET:
                     raise
+                delay = REFUSED_DELAYS[refusals]
+                refusals += 1
                 log.debug("HTTP %s at byte %d; asking again", e.status, self._pos)
                 self._drop_connection()
-                self._cancel.wait(0.4 * failures)
+                self._cancel.wait(delay)
                 continue
             except (OSError, http.client.HTTPException) as e:
                 if self._cancel.is_set():
@@ -241,7 +264,8 @@ class HttpStream:
                 self._drop_connection()
                 self._cancel.wait(0.3 * failures)
                 continue
-            failures = 0
+            failures = refusals = 0
+            refused_since = 0.0
             if done:
                 break
         else:
@@ -307,6 +331,7 @@ class HttpStream:
         if status not in (200, 206):
             resp.read()
             raise StreamError(f"HTTP {status}", status)
+        self._opened.set()  # a usable response: open() may return, the body follows
         whole = status == 200  # the server ignored the Range header
         if whole:
             if start:

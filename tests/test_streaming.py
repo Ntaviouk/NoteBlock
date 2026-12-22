@@ -5,6 +5,7 @@ import os
 import tempfile
 import threading
 import time
+import types
 import unittest
 
 from noteblock import streaming
@@ -141,6 +142,47 @@ class HttpStreamTest(ServerCase):
         stream = streaming.HttpStream(self.url)
         self.assertEqual(self.drain(stream), DATA)
         self.assertIsNone(stream.error)
+
+
+class OpenTest(ServerCase):
+    def test_refusal_is_raised_quickly(self):
+        Handler.mode = "403"
+        stream = streaming.HttpStream(self.url)
+        started = time.monotonic()
+        with self.assertRaises(streaming.StreamError) as caught:
+            stream.open()
+        self.assertEqual(caught.exception.status, 403)
+        self.assertLess(time.monotonic() - started, 1.5)
+        self.assertEqual(len(Handler.seen), 3)  # one request and two retries
+        self.assertTrue(stream.closed)
+
+    def test_a_passing_403_opens_within_the_budget(self):
+        Handler.mode = "403_twice"
+        stream = streaming.HttpStream(self.url)
+        started = time.monotonic()
+        stream.open()
+        self.assertLess(time.monotonic() - started, 1.5)
+        self.assertEqual(self.drain(stream), DATA)
+
+    def test_open_succeeds_without_consuming_data(self):
+        stream = streaming.HttpStream(self.url)
+        stream.open()
+        self.assertEqual(self.drain(stream), DATA)
+
+    def test_direct_source_does_not_start_ffmpeg_for_a_refused_url(self):
+        from unittest import mock
+
+        from noteblock import player
+
+        Handler.mode = "403"
+        track = types.SimpleNamespace(info={"url": self.url, "protocol": "https"}, acodec="opus")
+        started = time.monotonic()
+        with mock.patch.object(player, "HttpAudio") as audio:
+            with self.assertRaises(streaming.StreamError) as caught:
+                player.direct_source(track, bitrate=96, start=0.0, filters=player.NO_FILTERS)
+        audio.assert_not_called()
+        self.assertEqual(caught.exception.status, 403)
+        self.assertLess(time.monotonic() - started, 2.0)
 
 
 class DownloadTest(ServerCase):

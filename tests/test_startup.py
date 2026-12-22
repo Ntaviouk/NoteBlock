@@ -131,10 +131,14 @@ class FakeTrack:
 
     def __init__(self):
         self.info = {"url": "https://x/a", "protocol": "https"}
-        self.invalidated = self.resolved = 0
+        self.invalidated = self.resolved = self.plain_retries = 0
 
     def invalidate(self):
         self.invalidated += 1
+
+    async def retry_plain(self):
+        self.plain = True
+        self.plain_retries += 1
 
     async def resolve(self):
         self.resolved += 1
@@ -191,9 +195,44 @@ class DirectFallbackTest(unittest.IsolatedAsyncioTestCase):
         a, b = self.patches(lambda *args, **kwargs: sources_made.pop(0))
         with a, b:
             got = await player.GuildPlayer._stream(self.fake, track, None, 0.0)
-        self.assertEqual((track.invalidated, track.resolved), (1, 1))
+        self.assertEqual((track.invalidated, track.plain_retries), (1, 1))  # default clients
         self.assertEqual(self.ytdlp, [])
         self.assertTrue(got.ok)
+
+    async def test_refusal_raised_before_ffmpeg_is_handled_the_same_way(self):
+        outcomes = [StreamError("HTTP 403", 403), FakeSource()]
+
+        def direct(*args, **kwargs):
+            outcome = outcomes.pop(0)
+            if isinstance(outcome, Exception):
+                raise outcome
+            return outcome
+
+        track = FakeTrack()
+        a, b = self.patches(direct)
+        with a, b:
+            got = await player.GuildPlayer._stream(self.fake, track, None, 0.0)
+        self.assertEqual(track.plain_retries, 1)
+        self.assertEqual(self.ytdlp, [])
+        self.assertTrue(got.ok)
+
+    async def test_refused_twice_uses_ytdlp_with_its_own_extraction(self):
+        def direct(*args, **kwargs):
+            raise StreamError("HTTP 403", 403)
+
+        seen = {}
+
+        def yt(*args, **kwargs):
+            seen.update(kwargs)
+            return FakeSource()
+
+        track = FakeTrack()
+        with mock.patch.object(player, "direct_source", direct):
+            with mock.patch.object(player, "YTDLPAudio", yt):
+                got = await player.GuildPlayer._stream(self.fake, track, None, 0.0)
+        self.assertTrue(got.ok)
+        self.assertEqual(track.plain_retries, 1)  # only one default-client lookup
+        self.assertIsNone(seen["info"])
 
     async def test_formats_that_need_ytdlp_skip_the_direct_path(self):
         track = FakeTrack()
