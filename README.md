@@ -337,6 +337,8 @@ The bot reads its configuration from environment variables. For local runs they 
 | `YTDLP_COOKIES` | No | Contents of `cookies.txt` (Netscape format), for when YouTube blocks the server. |
 | `YTDLP_COOKIES_B64` | No | Base64 of `cookies.txt`; used instead of `YTDLP_COOKIES` when set. Recommended for Heroku, because web forms can mangle tabs. |
 | `YTDLP_COOKIES_FILE` | No | Path of a `cookies.txt` file (raw Netscape text). Precedence: `YTDLP_COOKIES_B64`, then `YTDLP_COOKIES_FILE`, then `YTDLP_COOKIES`. A missing or unreadable file is logged as a warning and the next source is used. On the phone: `/root/NoteBlock/cookies.txt`. |
+| `YTDLP_COOKIES_MODE` | No | When the cookies are used: `fallback` (default), `always` or `off`. See [Age-restricted videos](#age-restricted-videos-account-cookies-as-a-fallback). |
+| `YTDLP_COOKIES_MAX_PER_HOUR` | No | Most extractions per hour that may use the account cookies in `fallback` mode (default 20); over it the video is skipped. |
 | `UPDATE_INTERVAL` | No | Phone hosting only: seconds between checks of the `production` branch (default 60, minimum 10). |
 | `POT_PROVIDER_URL` | No | Base URL of the PO token provider. Set to `http://127.0.0.1:4416` in the Docker image, where the provider is started automatically; empty (the default when running locally) means yt-dlp's own defaults. See [YouTube PO tokens](#youtube-po-tokens). |
 | `YTDLP_PLAYER_CLIENTS` | No | Comma-separated YouTube player clients (`default` = yt-dlp's own choice for the session). With `POT_PROVIDER_URL` set the default is `default,mweb`. Without a provider and without cookies the default is `visionos`, which skips yt-dlp's JavaScript challenge and halves lookup time (on failure the lookup is retried with yt-dlp's defaults); set `default` to turn that off. |
@@ -501,6 +503,20 @@ After a Wi-Fi or DNS outage the gateway can resume while the voice handshake nev
 When YouTube shows this check, the bot stops contacting YouTube for 10 minutes (a circuit breaker, logged once as a warning). In that time Spotify tracks, albums, playlists, artists and plain-text queries are played from SoundCloud instead: the first search result that is longer than 35 seconds, is not a 30-second preview and, when the duration is known (Spotify), is within 15 seconds of it. If SoundCloud has no suitable match the track is skipped. Direct YouTube links and YouTube channels are rejected or skipped, with one notice per server for each block window; SoundCloud links keep working and the queue is not cleared. After 10 minutes YouTube is tried again. To make YouTube work again, refresh the cookies as described below.
 
 YouTube often blocks data-center IP addresses, including Heroku's. On the phone, a residential IP address usually avoids the block. Export your browser cookies to a `cookies.txt` file in Netscape format while logged in to YouTube (for example with the "Get cookies.txt LOCALLY" extension) and paste the entire file contents into the `YTDLP_COOKIES` variable (on the phone, put the file on disk and set `YTDLP_COOKIES_FILE` instead). Use a dedicated throwaway account: the cookies grant access to the account, so treat them like a password and never commit them. Cookies expire over time; export them again when that happens.
+
+### Age-restricted videos: account cookies as a fallback
+
+With cookies configured and `YTDLP_COOKIES_MODE=fallback` (the default) the account cookies are used only for a video that asks for a sign-in ("Sign in to confirm your age", "inappropriate for some users"). Every other lookup runs without cookies, so the account is not exposed to normal traffic.
+
+- When a user's request hits such a check, that one video is retried once with the cookies (a fresh yt-dlp instance with a private copy of the cookie file, one at a time). If that works, the video is remembered for 24 hours and later lookups and downloads of it use the cookies directly. It does not count towards the circuit breaker or the per-video skip.
+- Speculative lookups (autocomplete, look-ahead, warm-up) never use the cookies themselves; they only reuse a result that a user's request already resolved with them.
+- At most `YTDLP_COOKIES_MAX_PER_HOUR` (default 20) extractions per hour use the cookies; beyond that the video is skipped with the usual "wants a sign-in" message.
+- The log shows `Used account cookies for age-restricted video <id>` (cookie values are never logged).
+- `always` sends the cookies with every extraction (the previous behaviour, for hosts YouTube blocks outright); `off` never loads or uses them.
+
+Privacy and risk: Google can tie these requests to the account, and automated use of an account can get it limited or banned. Use an adult account you can afford to lose, keep the file private, and prefer `fallback`.
+
+To enable it on the phone: put the exported file at `/root/NoteBlock/cookies.txt`, add `YTDLP_COOKIES_FILE=/root/NoteBlock/cookies.txt` to `.env` and run `noteblock restart`.
 
 Web forms (such as the Heroku Dashboard) can turn the tabs in `cookies.txt` into spaces or change the newlines, which breaks the file. The bot repairs the common cases, but the reliable way is to set `YTDLP_COOKIES_B64` instead, which holds the base64-encoded file and survives any form:
 
