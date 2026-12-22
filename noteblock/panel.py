@@ -110,6 +110,8 @@ class Panel:
         self._key: tuple | None = None  # what the message shows now
         self._task: asyncio.Task | None = None
         self._marker: int | None = None  # the timestamp shown (see _stable)
+        self._redraw: asyncio.Task | None = None  # the forced redraw in flight (request_refresh)
+        self._redraw_again = False
         self._quiet_until = 0.0  # monotonic time before which timed refreshes are skipped
         self._show_view(self.state())
 
@@ -249,6 +251,20 @@ class Panel:
                 return
             self._key = key
 
+    def request_refresh(self) -> None:
+        """Redraw the message soon, without waiting for it. At most one such redraw is in flight;
+        requests that arrive meanwhile are merged into one more."""
+        if not self.active or self.message is None:
+            return
+        self._redraw_again = True
+        if self._redraw is None or self._redraw.done():
+            self._redraw = asyncio.create_task(self._redraws(), name=f"panel-redraw-{id(self):x}")
+
+    async def _redraws(self) -> None:
+        while self._redraw_again and self.active:
+            self._redraw_again = False
+            await self.refresh(force=True)
+
     async def resend(self) -> bool:
         """Post the panel again at the bottom of its channel and delete the old message."""
         async with self._lock:
@@ -280,6 +296,7 @@ class Panel:
     def stop_updates(self) -> None:
         """Make the panel inert right away: no more edits, no updater task."""
         self.active = False
+        self._redraw_again = False
         task, self._task = self._task, None
         if task is not None and task is not asyncio.current_task():
             task.cancel()
@@ -324,6 +341,12 @@ async def _reply(interaction: discord.Interaction, text: str) -> None:
         if is_expired(e):
             raise  # the view's on_error logs it as an expired interaction
         log.info("Can't answer the click: %s", e)
+
+
+async def _acknowledge(interaction: discord.Interaction) -> None:
+    """Acknowledge a click once its (quick) action has been started."""
+    if not interaction.response.is_done():
+        await interaction.response.defer()
 
 
 async def _guard(
@@ -383,16 +406,24 @@ class PlayerControls(SafeErrors, discord.ui.View):
 
     @discord.ui.button(label="||", custom_id="nb:pause", style=discord.ButtonStyle.secondary)
     async def pause(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
-        if player := await _guard(interaction):
-            if player.is_paused():
-                await player.resume()
-            else:
-                await player.pause()
+        # The action goes first and the click is acknowledged afterwards: Discord's round trip
+        # for the acknowledgement would otherwise delay it (a quick action, well within 3 s).
+        if player := await _guard(interaction, defer=False):
+            try:
+                if player.is_paused():
+                    await player.resume()
+                else:
+                    await player.pause()
+            finally:
+                await _acknowledge(interaction)
 
     @discord.ui.button(label=">>|", custom_id="nb:next", style=discord.ButtonStyle.secondary)
     async def skip(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
-        if player := await _guard(interaction):
-            player.skip()
+        if player := await _guard(interaction, defer=False):
+            try:
+                player.skip()  # before the acknowledgement: see pause()
+            finally:
+                await _acknowledge(interaction)
 
     @discord.ui.button(label="[]", custom_id="nb:stop", style=discord.ButtonStyle.secondary)
     async def stop_button(

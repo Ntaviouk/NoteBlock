@@ -29,7 +29,15 @@ from .filters import (
 from .interactions import SafeTree
 from .panel import PlayerControls
 from .panel_store import PanelStore, cleanup_stored
-from .player import EMBED_COLOR, GuildPlayer, fmt_duration, loading_text, track_link
+from .player import (
+    EMBED_COLOR,
+    GuildPlayer,
+    WarmFFmpeg,
+    channel_bitrate,
+    fmt_duration,
+    loading_text,
+    track_link,
+)
 from .radio import LIST_SIZE, RadioBrowser, RadioError
 from .radio_ui import RadioControls
 from .settings import SettingsStore
@@ -56,6 +64,7 @@ class NoteBlock(commands.Bot):
         self.settings = SettingsStore()  # per-server settings (/settings)
         self.panel_store = PanelStore()  # posted panel messages, cleaned up after a restart
         self._panels_cleaned = False
+        self._prewarm: asyncio.Task | None = None
         self.voice_failures: list[float] = []  # monotonic times of failed voice connects
         self.http_session: aiohttp.ClientSession | None = None
         self.radio_browser = RadioBrowser(None)  # gets the shared session in setup_hook
@@ -96,6 +105,8 @@ class NoteBlock(commands.Bot):
 
     async def on_ready(self) -> None:
         log.info("Logged in as %s (%s) on %d servers", self.user, self.user.id, len(self.guilds))
+        if self._prewarm is None:  # the first /play and /radio shouldn't pay for cold caches
+            self._prewarm = asyncio.create_task(self._warm_up(), name="prewarm")
         if not self._panels_cleaned:  # panels of the previous process: their buttons are dead
             self._panels_cleaned = True
             try:
@@ -103,6 +114,15 @@ class NoteBlock(commands.Bot):
                 log.info("Cleaned up %d panel messages of the previous run", count)
             except Exception:
                 log.exception("Cleaning up the old panels failed")
+
+    async def _warm_up(self) -> None:
+        async def radio() -> None:
+            try:
+                await self.radio_browser.popular()  # the mirror list, TLS and the station pool
+            except Exception as e:  # RadioError, network trouble: /radio then tries again itself
+                log.debug("Warm-up of the radio directory failed: %s", e)
+
+        await asyncio.gather(sources.prewarm(self.spotify), radio())
 
     async def on_message(self, message: discord.Message) -> None:
         # Only counts messages for the sticky panel; no message content is needed for that.
@@ -181,6 +201,7 @@ class Music(commands.Cog):
         quiet = self._quiet(interaction)
         await interaction.response.defer(thinking=True, ephemeral=quiet)
 
+        warm = self._warm_ffmpeg(interaction, channel, query)  # starts while everything else runs
         try:
             # Connecting to voice and looking the track up are both slow: do them together.
             tracks, error = await join_while(
@@ -189,6 +210,8 @@ class Music(commands.Cog):
                 channel,
                 self._lookup(query),
             )
+            if tracks is not None and warm is not None:
+                tracks[0].warm, warm = warm, None  # whoever starts that track takes it over
         except sources.SourceError as e:
             await interaction.followup.send(f"{e}", suppress_embeds=True)
             return
@@ -196,6 +219,9 @@ class Music(commands.Cog):
             log.exception("Failed to resolve %r", query)
             await interaction.followup.send("Something went wrong while looking up the track.")
             return
+        finally:
+            if warm is not None:
+                warm.discard()  # the lookup or the connection failed: nobody needs it
         if error:
             await interaction.followup.send(error)
             return
@@ -234,6 +260,23 @@ class Music(commands.Cog):
             player.add(t)
         if msg:
             await interaction.followup.send(msg, suppress_embeds=True)
+
+    def _warm_ffmpeg(
+        self, interaction: discord.Interaction, channel: discord.VoiceChannel, query: str
+    ) -> WarmFFmpeg | None:
+        """FFmpeg for the track that is about to start playing: started now, it is ready when
+        the lookup and the voice connection are (it takes 0.5-0.9 s to start on a phone)."""
+        player = self.bot.players.get(interaction.guild_id)
+        if player is not None and (player.busy or not player.queue.empty()):
+            return None  # the track waits for its turn
+        if not sources.plays_from_youtube(query):
+            return None
+        filters = player.filters if player is not None else NO_FILTERS
+        try:
+            return WarmFFmpeg(copy=True, bitrate=channel_bitrate(channel), filters=filters)
+        except Exception as e:  # an optimisation, never a reason to fail /play
+            log.debug("Couldn't start FFmpeg ahead: %s", e)
+            return None
 
     async def _lookup(self, query: str) -> sources.TrackList:
         """Resolve ``query``; the first track's stream lookup is started right away (in the

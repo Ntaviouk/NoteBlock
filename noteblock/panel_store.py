@@ -8,9 +8,11 @@ Panels are tracked in memory only; after a restart the old messages would keep t
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
+import threading
 from pathlib import Path
 from typing import TYPE_CHECKING, NamedTuple
 
@@ -41,6 +43,12 @@ class PanelStore:
     def __init__(self, path: Path | None = None) -> None:
         self.path = path if path is not None else data_dir() / FILE_NAME
         self._data: dict[int, dict[str, tuple[int, int, str]]] = {}
+        self._io_lock = threading.Lock()  # guards the fields below
+        self._io_lock_file = threading.Lock()  # one file write at a time
+        self._latest: tuple[int, str] | None = None  # state waiting for the background writer
+        self._gen = 0  # numbers the states; an older one never overwrites a newer file
+        self._written = 0
+        self._writing = False
         self.load()
 
     def load(self) -> None:
@@ -74,7 +82,7 @@ class PanelStore:
 
     def set(self, guild_id: int, slot: str, channel_id: int, message_id: int, kind: str) -> None:
         self._data.setdefault(guild_id, {})[slot] = (channel_id, message_id, kind)
-        self.save()
+        self._changed()
 
     def clear(self, guild_id: int, slot: str, message_id: int | None = None) -> None:
         """Forget a slot (only if it still holds ``message_id``, when given)."""
@@ -85,7 +93,7 @@ class PanelStore:
         del slots[slot]
         if not slots:
             del self._data[guild_id]
-        self.save()
+        self._changed()
 
     def take_all(self) -> list[StoredPanel]:
         """Everything stored, removed from the store (and the file)."""
@@ -98,7 +106,45 @@ class PanelStore:
         self.save()
         return entries
 
+    def _changed(self) -> None:
+        """Persist a change without making the event loop wait for the disk (9 ms per write on
+        the phone host, several per track change): the state is rendered here, the file is written
+        by a worker thread, and changes made in the meantime share one write."""
+        state = self._stamp()
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:  # no event loop (start-up, tests): just write it
+            self._write(*state)
+            return
+        with self._io_lock:
+            self._latest = state
+            if self._writing:
+                return
+            self._writing = True
+        loop.run_in_executor(None, self._drain)
+
+    def _drain(self) -> None:
+        while True:
+            with self._io_lock:
+                state, self._latest = self._latest, None
+                if state is None:
+                    self._writing = False
+                    return
+            self._write(*state)
+
     def save(self) -> None:
+        """Write the current state now (and drop any older state still waiting to be written)."""
+        state = self._stamp()
+        with self._io_lock:
+            self._latest = None
+        self._write(*state)
+
+    def _stamp(self) -> tuple[int, str]:
+        with self._io_lock:
+            self._gen += 1
+            return self._gen, self._render()
+
+    def _render(self) -> str:
         payload = {
             "version": 1,
             "guilds": {
@@ -109,11 +155,18 @@ class PanelStore:
                 for gid, slots in sorted(self._data.items())
             },
         }
+        return json.dumps(payload, indent=2)
+
+    def _write(self, gen: int, text: str) -> None:
         tmp = self.path.with_name(self.path.name + ".tmp")
         try:
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
-            os.replace(tmp, self.path)  # atomic: a crash never leaves a half-written file
+            with self._io_lock_file:
+                if gen < self._written:
+                    return  # a newer state is already on disk
+                self._written = gen
+                self.path.parent.mkdir(parents=True, exist_ok=True)
+                tmp.write_text(text, encoding="utf-8")
+                os.replace(tmp, self.path)  # atomic: a crash never leaves a half-written file
         except OSError as e:
             log.warning("Couldn't save the panels to %s: %s", self.path, e)
 

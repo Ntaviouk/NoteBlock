@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import collections
 import functools
+import io
 import json
 import logging
 import os
@@ -27,6 +28,7 @@ from .sources import (
     SourceError,
     Track,
     YouTubeBlockedError,
+    is_youtube_query,
     private_cookie_copy,
     youtube_blocked_until,
     ytdlp_cli_args,
@@ -57,11 +59,12 @@ PREBUFFER_TIMEOUT = 20  # seconds to wait for the pre-buffer before playing what
 FRAME_SECONDS = 0.02  # every Opus packet the voice client sends is 20 ms of audio
 HISTORY_SIZE = 20  # played tracks remembered for "previous"
 PREVIOUS_RESTART_AFTER = 5  # seconds into a track after which "previous" restarts it instead
-FILTER_DEBOUNCE = 0.5  # seconds of quiet after the last /filter change before it is applied
+FILTER_DEBOUNCE = 0.25  # seconds of quiet after the last /filter change before it is applied
 STICKY_AFTER = 5  # the panel moves to the bottom once this many messages are below it
 STICKY_COOLDOWN = 15.0  # seconds between two such moves of one server's panel
 LOOKAHEAD = 3  # queued tracks whose lookup is started in the background
 LOOKAHEAD_CONCURRENCY = 2  # lookups of those that run at the same time
+CACHE_AHEAD = 2  # queued tracks whose audio is downloaded ahead (the first one first)
 
 
 class BufferedOpusAudio(discord.FFmpegOpusAudio):
@@ -159,6 +162,11 @@ class BufferedOpusAudio(discord.FFmpegOpusAudio):
             reader.join(timeout=2)
 
 
+def channel_bitrate(channel) -> int:
+    """kbps to encode for a voice channel (its own bitrate, within sane bounds)."""
+    return min(max(channel.bitrate // 1000, MIN_BITRATE), MAX_BITRATE)
+
+
 def _seek_options(start: float) -> str:
     return "-nostdin" + (f" -ss {start:.2f}" if start else "")
 
@@ -189,11 +197,93 @@ class FileAudio(BufferedOpusAudio):
         )
 
 
+class _CommandProbe(discord.FFmpegOpusAudio):
+    """Builds the FFmpeg command line discord.py would run, without starting anything."""
+
+    class Captured(Exception):  # noqa: N818 - carries the result out of the constructor
+        def __init__(self, command: list[str], kwargs: dict) -> None:
+            super().__init__(command)
+            self.command, self.kwargs = command, kwargs
+
+    def _spawn_process(self, args, **kwargs):
+        raise self.Captured(list(args), kwargs)
+
+
+class WarmFFmpeg:
+    """An FFmpeg started before its input is known, waiting on its stdin.
+
+    Starting FFmpeg costs 0.5-0.9 s on the phone host (mostly loading it under proot), about as
+    long as the track lookup or opening the stream. Starting it at the same time hides that.
+    :class:`HttpAudio` takes the process over when its command line is the same, else it starts
+    its own; whoever does not take it calls :meth:`discard`.
+    """
+
+    TTL = 30.0  # seconds a process that nobody took waits before it is stopped
+
+    def __init__(self, *, copy: bool, bitrate: int, filters: FilterSet = NO_FILTERS) -> None:
+        try:
+            _CommandProbe(
+                io.BytesIO(),
+                pipe=True,
+                codec="copy" if copy and not filters.active else None,
+                bitrate=bitrate,
+                before_options=_seek_options(0.0),
+                options=audio_options(filters),
+                stderr=subprocess.DEVNULL,  # a refused stream ends it early: no error noise
+            )
+        except _CommandProbe.Captured as probe:
+            self.command, self._kwargs = probe.command, probe.kwargs
+        self._lock = threading.Lock()
+        self._process: subprocess.Popen | None = None
+        self._dead = False
+        self._thread = threading.Thread(target=self._spawn, daemon=True, name="noteblock-warm")
+        self._thread.start()
+        self._expiry = threading.Timer(self.TTL, self.discard)  # the track may never be played
+        self._expiry.daemon = True
+        self._expiry.start()
+
+    def _spawn(self) -> None:
+        try:
+            process = subprocess.Popen(
+                self.command,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                **self._kwargs,
+            )
+        except (OSError, subprocess.SubprocessError) as e:
+            log.debug("Starting FFmpeg ahead failed: %s", e)
+            return
+        with self._lock:
+            if not self._dead:
+                self._process = process
+                return
+        stop_process(process)
+
+    def take(self, command: list[str]) -> subprocess.Popen | None:
+        """The waiting process if ``command`` is what it was started with, else None."""
+        self._thread.join(timeout=10)
+        with self._lock:
+            if self._dead or self._process is None or command != self.command:
+                return None
+            process, self._process = self._process, None
+        self._expiry.cancel()
+        return process
+
+    def discard(self) -> None:
+        """Stop the process if nobody took it (idempotent, never blocks)."""
+        self._expiry.cancel()
+        with self._lock:
+            self._dead = True
+            process, self._process = self._process, None
+        if process is not None:
+            threading.Thread(target=stop_process, args=(process,), daemon=True).start()
+
+
 class HttpAudio(BufferedOpusAudio):
     """Opus audio from a stream URL that this process downloads (see ``streaming.py``).
 
     The extraction already produced the URL and headers, so no yt-dlp process is needed. The
     fetching starts (and waits for YouTube's ``available_at``) while FFmpeg is still starting.
+    With ``warm`` the FFmpeg is already started (see :class:`WarmFFmpeg`).
     """
 
     def __init__(
@@ -205,8 +295,10 @@ class HttpAudio(BufferedOpusAudio):
         bitrate: int,
         start: float = 0.0,
         filters: FilterSet = NO_FILTERS,
+        warm: WarmFFmpeg | None = None,
     ) -> None:
         self._init_buffer(start, filters)
+        self._warm = warm
         self.http = stream
         self.wait = wait  # seconds the site asked us to wait before downloading
         self.prebuffer_timeout = PREBUFFER_TIMEOUT + wait
@@ -223,6 +315,18 @@ class HttpAudio(BufferedOpusAudio):
         except BaseException:
             stream.close()
             raise
+
+    def _pipe_writer(self, source) -> None:
+        try:
+            super()._pipe_writer(source)
+        except AttributeError:  # cleanup() took the pipe away just as the stream ended
+            pass
+
+    def _spawn_process(self, args, **kwargs):
+        warm, self._warm = self._warm, None
+        if warm is not None and (process := warm.take(list(args))) is not None:
+            return process
+        return super()._spawn_process(args, **kwargs)
 
     def _failed(self) -> bool:
         return self.http.error is not None and not self._packets
@@ -258,7 +362,12 @@ class UrlAudio(BufferedOpusAudio):
 
 
 def direct_source(
-    track: Track, *, bitrate: int, start: float, filters: FilterSet
+    track: Track,
+    *,
+    bitrate: int,
+    start: float,
+    filters: FilterSet,
+    warm: WarmFFmpeg | None = None,
 ) -> BufferedOpusAudio | None:
     """A source that plays ``track`` without a yt-dlp process, None if its format needs one.
 
@@ -279,8 +388,10 @@ def direct_source(
         not_before=time.time() + wait if wait else 0.0,
         size=size if isinstance(size, int) and size > 0 else None,
     )
-    if not wait:
+    if not wait and warm is None:
         # Learn about a refused URL (HTTP 403) before FFmpeg is started, not from its exit code.
+        # With FFmpeg already running (``warm``) there is nothing left to save: the request and
+        # FFmpeg's start-up overlap, and a refusal ends the pre-buffering at once (``_failed``).
         stream.open()
     return HttpAudio(
         stream,
@@ -289,6 +400,7 @@ def direct_source(
         bitrate=bitrate,
         start=start,
         filters=filters,
+        warm=warm,
     )
 
 
@@ -450,7 +562,7 @@ class GuildPlayer:
         self.queue = TrackQueue()
         self.current: Track | None = None
         self.history: collections.deque[Track] = collections.deque(maxlen=HISTORY_SIZE)
-        self.cache = TrackCache(guild.id, on_change=self._plan)
+        self.cache = TrackCache(guild.id, on_change=self._plan, wait_idle=self._wait_idle)
         self._source: BufferedOpusAudio | None = None  # what the voice client plays now
         self._next = asyncio.Event()
         self._closed = False
@@ -482,6 +594,11 @@ class GuildPlayer:
         self._lookups: dict[str, asyncio.Task] = {}  # Track.uid -> its lookup
         self._prefetched: set[str] = set()  # tracks already tried (one attempt each)
         self._lookup_gate = asyncio.Semaphore(LOOKAHEAD_CONCURRENCY)
+        # Opening the track that is about to play comes first: while one is being opened the
+        # background work (look-ahead lookups, downloads) waits, so it can't slow that start down.
+        self._opening = 0
+        self._idle = asyncio.Event()
+        self._idle.set()
         self.task = asyncio.create_task(self._loop(), name=f"player-{guild.id}")
 
     @property
@@ -573,9 +690,11 @@ class GuildPlayer:
         if self._closed or self.current is None:  # between tracks the loop is still using files
             return
         head = self._head()
+        ahead = self.upcoming[:CACHE_AHEAD]
         previous = self.history[-1] if self.history else None
-        want = [t for t in (head, self.current) if t is not None]
-        self.cache.sync([t for t in (previous, self.current, head) if t is not None], want)
+        want = [t for t in (head, self.current, *ahead[1:]) if t is not None]
+        keep = [t for t in (previous, self.current, *ahead) if t is not None]
+        self.cache.sync(keep, want)
         self._arm(head)
         window = self.upcoming[:LOOKAHEAD]
         ids = {t.uid for t in window}
@@ -647,9 +766,14 @@ class GuildPlayer:
         if self._lookups.get(uid) is task:
             del self._lookups[uid]
 
+    async def _wait_idle(self) -> None:
+        """Return once no track is being opened (see ``_opening``)."""
+        await self._idle.wait()
+
     async def _prefetch(self, track: Track) -> None:
         try:
             async with self._lookup_gate:
+                await self._wait_idle()
                 await track.resolve()
         except Exception as e:  # playback retries it when the track's turn comes
             log.debug("Prefetch of %s failed: %s", track.query, e)
@@ -816,10 +940,14 @@ class GuildPlayer:
                 store.clear(self.guild.id, "panel", panel.message.id)
 
     async def _refresh_panel(self, *, force: bool = True) -> None:
-        """Redraw the panel now (pause, resume, seek, previous)."""
+        """Redraw the panel (pause, resume, seek, previous) without making the caller wait for
+        Discord: a forced redraw is queued behind an edit that is in flight, and merged."""
         panel = self.panel
         if panel is not None and panel.is_current():
-            await panel.refresh(force=force)
+            if force:
+                panel.request_refresh()
+            else:
+                await panel.refresh(force=False)
 
     async def _open(
         self, track: Track, vc: discord.VoiceClient, start: float = 0.0
@@ -829,6 +957,18 @@ class GuildPlayer:
         Uses the cached file when there is one (near-instant), else streams it. Logs where the
         time went (lookup, opening the stream, first audio).
         """
+        self._opening += 1
+        self._idle.clear()
+        try:
+            return await self._open_now(track, vc, start)
+        finally:
+            self._opening -= 1
+            if not self._opening:
+                self._idle.set()
+
+    async def _open_now(
+        self, track: Track, vc: discord.VoiceClient, start: float
+    ) -> BufferedOpusAudio | None:
         timings = StartTimings()
         label = "seek" if start else "start"
         source = await self._take_armed(track) if not start else None
@@ -847,18 +987,44 @@ class GuildPlayer:
             log.warning("Cached audio of %r is unusable; streaming it instead", track.title)
             self.cache.discard(track)
             timings.mark("file failed")
-        await track.resolve()
-        timings.mark("lookup")
-        source = await self._stream(track, vc, start, timings)
-        if source is None and not track.plain:
-            log.warning("No audio from %r; retrying with yt-dlp's default clients", track.title)
-            await track.retry_plain()
-            timings.mark("retry lookup")
-            source = await self._stream(track, vc, start, timings)
+        warm = self._warm_ffmpeg(track, vc, start)  # starts while the lookup runs
+        try:
+            await track.resolve()
+            timings.mark("lookup")
+            source = await self._stream(track, vc, start, timings, warm)
+            if source is None and not track.plain:
+                log.warning("No audio from %r; retrying with yt-dlp's default clients", track.title)
+                await track.retry_plain()
+                timings.mark("retry lookup")
+                source = await self._stream(track, vc, start, timings)
+        finally:
+            if warm is not None:
+                warm.discard()  # a no-op once a source took the process over
         if source is not None:
             via = "direct" if isinstance(source, HttpAudio | UrlAudio) else "yt-dlp"
             log.info(timings.line(track.title, label, via))
         return source
+
+    def _warm_ffmpeg(
+        self, track: Track, vc: discord.VoiceClient, start: float
+    ) -> WarmFFmpeg | None:
+        """The FFmpeg a streamed YouTube track will most likely need (Opus, from stdin): the one
+        /play started already, else a new one."""
+        warm, track.warm = track.warm, None
+        if start:
+            if warm is not None:
+                warm.discard()
+            return None
+        if warm is not None:
+            return warm
+        if not (is_youtube_query(track.query) or direct_kind(track.info) == "http"):
+            return None
+        copy = track.acodec == "opus" if track.fresh else True
+        try:
+            return WarmFFmpeg(copy=copy, bitrate=self._bitrate(vc), filters=self.filters)
+        except Exception as e:  # never let an optimisation break the start
+            log.debug("Couldn't start FFmpeg ahead: %s", e)
+            return None
 
     async def _stream(
         self,
@@ -866,6 +1032,7 @@ class GuildPlayer:
         vc: discord.VoiceClient,
         start: float,
         timings: StartTimings | None = None,
+        warm: WarmFFmpeg | None = None,
     ) -> BufferedOpusAudio | None:
         """Stream ``track``: straight from its URL when its format allows, else (or if that fails
         for any reason) through a yt-dlp process."""
@@ -878,7 +1045,12 @@ class GuildPlayer:
             refused = False
             try:
                 source = await asyncio.to_thread(
-                    direct_source, track, bitrate=bitrate, start=start, filters=self.filters
+                    direct_source,
+                    track,
+                    bitrate=bitrate,
+                    start=start,
+                    filters=self.filters,
+                    warm=warm if attempt == 1 else None,
                 )
                 if timings is not None:
                     timings.mark("stream")
@@ -933,7 +1105,7 @@ class GuildPlayer:
 
     @staticmethod
     def _bitrate(vc: discord.VoiceClient) -> int:
-        return min(max(vc.channel.bitrate // 1000, MIN_BITRATE), MAX_BITRATE)
+        return channel_bitrate(vc.channel)
 
     async def _file_source(
         self, track: Track, vc: discord.VoiceClient, start: float
@@ -956,11 +1128,11 @@ class GuildPlayer:
         """Fill the buffer first so the first packets aren't late (PREBUFFER_PACKETS)."""
         try:
             ready = await asyncio.to_thread(source.prebuffer)
-        except BaseException:
-            source.cleanup()
+        except BaseException:  # cancelled: don't wait for the clean-up here
+            threading.Thread(target=source.cleanup, daemon=True).start()
             raise
-        if not ready:
-            source.cleanup()
+        if not ready:  # stopping FFmpeg takes a moment: not on the event loop
+            await asyncio.to_thread(source.cleanup)
         return ready
 
     async def _open_loading(
@@ -1031,7 +1203,7 @@ class GuildPlayer:
                 vc.play(source, after=self._after)
             except discord.ClientException as e:
                 log.error("vc.play failed: %s", e)
-                source.cleanup()
+                await asyncio.to_thread(source.cleanup)
                 self.current = self._source = None
                 if track.status_message:
                     await self._announce(track, f"Couldn't play “{track.title}”. Skipping.", None)
@@ -1104,14 +1276,14 @@ class GuildPlayer:
                 return False
             paused = vc.is_paused()
             if self.current is not track or not (vc.is_playing() or paused):
-                source.cleanup()  # the track ended or was skipped in the meantime
+                await asyncio.to_thread(source.cleanup)  # the track ended or was skipped
                 return False
             old = self._source
             try:
                 vc.source = source  # note: the voice client resumes playback when swapping
             except (ValueError, TypeError) as e:
                 log.warning("Couldn't swap the audio source: %s", e)
-                source.cleanup()
+                await asyncio.to_thread(source.cleanup)
                 return False
             if paused:
                 vc.pause()

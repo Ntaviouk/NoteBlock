@@ -2,7 +2,7 @@
 
 A server's :class:`TrackCache` keeps the audio of the tracks around the one that is playing in a
 temp directory: the one that just finished (``previous``), the playing one (for seeking) and the
-next one. Tracks are downloaded one at a time, in this process from the stream URL the lookup
+next ones. Tracks are downloaded one at a time, in this process from the stream URL the lookup
 found (see ``streaming.py``) or, when that is not possible, by ``python -m yt_dlp
 --load-info-json`` (so the extraction that resolved the track is not repeated). They keep their
 original container and codec.
@@ -22,7 +22,7 @@ import sys
 import tempfile
 import threading
 import time
-from collections.abc import Callable, Iterable
+from collections.abc import Awaitable, Callable, Iterable
 from typing import TYPE_CHECKING
 
 from .sources import ytdlp_cli_args
@@ -238,8 +238,14 @@ def _download_blocking(track: Track, directory: str, cancelled: threading.Event)
 class TrackCache:
     """Audio files of the tracks around the playing one, for one server."""
 
-    def __init__(self, guild_id: int, on_change: Callable[[], None] | None = None) -> None:
+    def __init__(
+        self,
+        guild_id: int,
+        on_change: Callable[[], None] | None = None,
+        wait_idle: Callable[[], Awaitable[None]] | None = None,
+    ) -> None:
         self._on_change = on_change  # called when a download finishes
+        self._wait_idle = wait_idle  # returns when nothing more urgent is going on (player.py)
         self.dir = os.path.join(ROOT, str(guild_id))
         self._files: dict[str, str] = {}  # Track.uid -> finished file
         self._failed: set[str] = set()  # downloads that failed; not retried while still wanted
@@ -311,6 +317,8 @@ class TrackCache:
                     self._on_change()
 
     async def _fetch(self, track: Track) -> str | None:
+        if self._wait_idle is not None:
+            await self._wait_idle()  # a track that is about to play is opened first
         try:
             await track.resolve()  # re-extracts if the stream URL went stale; shares lookups
         except Exception as e:
@@ -321,7 +329,7 @@ class TrackCache:
         size = _estimated_size(track)
         if size is not None and size > MAX_TRACK_BYTES:
             return None
-        if _dir_size(ROOT) + (size or 0) > CACHE_LIMIT:
+        if await asyncio.to_thread(_dir_size, ROOT) + (size or 0) > CACHE_LIMIT:  # walks the disk
             log.info("Audio cache is full; not caching %r", track.title)
             return None
         os.makedirs(self.dir, exist_ok=True)
