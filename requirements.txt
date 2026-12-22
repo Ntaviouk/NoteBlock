@@ -6,6 +6,9 @@ yt-dlp[default]>=2025.11.12
 # keep equal to ARG BGUTIL_VERSION there
 bgutil-ytdlp-pot-provider==2.0.2
 spotipy>=2.25.1
+# YouTube Music search: finds the right video of a song faster and more exactly than ytsearch1
+# (pure Python, no login; it only needs requests, which spotipy brings)
+ytmusicapi==1.12.4
 aiohttp>=3.10
 python-dotenv>=1.0
 certifi>=2024.2.2
