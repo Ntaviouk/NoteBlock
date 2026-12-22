@@ -11,7 +11,9 @@ is plain ASCII; only track titles can contain other characters.
 from __future__ import annotations
 
 import asyncio
+import collections
 import logging
+import statistics
 import time
 from typing import TYPE_CHECKING
 
@@ -45,6 +47,8 @@ GAP_FLOOR = MIN_EDIT_GAP - 0.05  # what refresh() enforces (a wake-up may come a
 LATENCY_START = 0.25  # first guess of the seconds a message.edit takes to show up
 LATENCY_MIN, LATENCY_MAX = 0.05, 1.0
 LATENCY_ALPHA = 0.3  # weight of the newest measurement in the latency average
+LATENCY_WINDOW = 5  # edits whose median feeds that average (one slow edit is not a trend)
+WAKE_SLACK = 0.03  # seconds a wake-up may be early before the clock sleeps the rest
 MARKER_DRIFT = 2  # seconds a countdown timestamp may drift before the panel adopts a new one
 DEFAULT_BACKOFF = 10.0  # seconds of no edits after a rate-limit answer without retry_after
 NO_MENTIONS = discord.AllowedMentions.none()  # a title can't ping anybody
@@ -146,6 +150,7 @@ class Panel:
         self._redraw_again = False
         self._quiet_until = 0.0  # monotonic time before which timed refreshes are skipped
         self._latency = LATENCY_START  # average seconds a message.edit takes
+        self._samples: collections.deque[float] = collections.deque(maxlen=LATENCY_WINDOW)
         self._last_edit: float | None = None  # monotonic time the last edit started
         self._at: int | None = None  # the whole second the scheduled edit in flight shows
         self._show_view(self.state())
@@ -279,6 +284,11 @@ class Panel:
             since = None if self._last_edit is None else time.monotonic() - self._last_edit
             at, delay = next_tick(self._raw_position(), self._speed(), self._latency, since)
             await asyncio.sleep(delay)
+            # Woke up early (the playback clock lagged behind the one the delay was computed
+            # from): wait the rest, so the edit doesn't announce the second ahead of the audio.
+            rest = (at - self._raw_position()) / self._speed() - self._latency
+            if self.active and WAKE_SLACK < rest <= 1.0:
+                await asyncio.sleep(rest)
             if self.active:
                 await self.refresh(at=at)
 
@@ -318,7 +328,8 @@ class Panel:
                 self.player.forget_panel(self)
                 return
             done = time.monotonic()
-            self._latency = update_latency(self._latency, done - now)
+            self._samples.append(done - now)
+            self._latency = update_latency(self._latency, statistics.median(self._samples))
             self._last_edit = now
             self._key = key
 
