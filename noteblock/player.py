@@ -466,7 +466,7 @@ class GuildPlayer:
         self._blocked_notice = 0.0  # youtube_blocked_until() value the channel was told about
         # Look-ahead: the first LOOKAHEAD queued tracks are resolved in the background while a
         # track plays, and the head's audio is downloaded into the cache (see _plan).
-        self._prefetch: dict[str, asyncio.Task] = {}  # Track.uid -> its lookup
+        self._lookups: dict[str, asyncio.Task] = {}  # Track.uid -> its lookup
         self._prefetched: set[str] = set()  # tracks already tried (one attempt each)
         self._lookup_gate = asyncio.Semaphore(LOOKAHEAD_CONCURRENCY)
         self.task = asyncio.create_task(self._loop(), name=f"player-{guild.id}")
@@ -566,8 +566,8 @@ class GuildPlayer:
         self._arm(head)
         window = self.upcoming[:LOOKAHEAD]
         ids = {t.uid for t in window}
-        for uid in [u for u in self._prefetch if u not in ids]:
-            self._prefetch.pop(uid).cancel()  # only stops waiting: the lookup itself carries on
+        for uid in [u for u in self._lookups if u not in ids]:
+            self._lookups.pop(uid).cancel()  # only stops waiting: the lookup itself carries on
         self._prefetched &= ids
         for track in window:  # one attempt per track; playback retries on failure
             if track.uid in self._prefetched:
@@ -575,7 +575,7 @@ class GuildPlayer:
             self._prefetched.add(track.uid)
             if not track.fresh:
                 task = asyncio.create_task(self._prefetch(track), name=f"lookup-{track.uid}")
-                self._prefetch[track.uid] = task
+                self._lookups[track.uid] = task
                 task.add_done_callback(functools.partial(self._prefetch_done, track.uid))
 
     def _arm(self, head: Track | None) -> None:
@@ -631,8 +631,8 @@ class GuildPlayer:
         return armed[1]
 
     def _prefetch_done(self, uid: str, task: asyncio.Task) -> None:
-        if self._prefetch.get(uid) is task:
-            del self._prefetch[uid]
+        if self._lookups.get(uid) is task:
+            del self._lookups[uid]
 
     async def _prefetch(self, track: Track) -> None:
         try:
@@ -642,8 +642,8 @@ class GuildPlayer:
             log.debug("Prefetch of %s failed: %s", track.query, e)
 
     async def _stop_background(self) -> None:
-        tasks = list(self._prefetch.values())
-        self._prefetch.clear()
+        tasks = list(self._lookups.values())
+        self._lookups.clear()
         self._drop_armed()
         for task in tasks:
             task.cancel()

@@ -271,3 +271,32 @@ class JoinWhileTest(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+
+class PrefetchPlanTest(unittest.IsolatedAsyncioTestCase):
+    """Adding a track while another plays starts a background lookup (regression: a dict
+    attribute once shadowed the ``_prefetch`` method and every /play during playback crashed)."""
+
+    async def test_add_while_playing_starts_lookup(self):
+        import types
+
+        guild = types.SimpleNamespace(id=4242, voice_client=None)
+        bot = types.SimpleNamespace(loop=asyncio.get_running_loop(), players={})
+        with mock.patch.object(player.GuildPlayer, "_loop", new=lambda self: asyncio.sleep(0)):
+            gp = player.GuildPlayer(bot, guild, channel=None)
+        self.assertTrue(callable(gp._prefetch))
+        gp.current = sources.Track(title="now", query="https://youtu.be/a")
+        resolved = []
+
+        async def fake_prefetch(track):
+            resolved.append(track)
+
+        gp.cache = mock.Mock(close=mock.AsyncMock())  # file caching is not what this test is about
+        with mock.patch.object(gp, "_prefetch", new=fake_prefetch):
+            nxt = sources.Track(title="next", query="https://youtu.be/b")
+            gp.queue.put_nowait(nxt)
+            gp._plan()  # must not raise
+            await asyncio.sleep(0)
+        self.assertIn(nxt, resolved)
+        await gp._stop_background()
