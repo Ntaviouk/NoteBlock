@@ -273,7 +273,6 @@ if __name__ == "__main__":
     unittest.main()
 
 
-
 class PrefetchPlanTest(unittest.IsolatedAsyncioTestCase):
     """Adding a track while another plays starts a background lookup (regression: a dict
     attribute once shadowed the ``_prefetch`` method and every /play during playback crashed)."""
