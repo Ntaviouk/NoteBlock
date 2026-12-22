@@ -8,8 +8,12 @@ per-stage timings. Nothing is sent to Discord. Example::
 
 Scenarios: yt_url, yt_query, spotify_track, spotify_query, spotify_playlist, skip, skip_cold,
 natural (a track ends by itself), seek, soak (40 s of playback: underruns, RAM), previous_back,
-previous, filter, radio, search_quality. ``--warmup`` plays a throwaway track first (a long-running
-service has warm yt-dlp / JS state). Environment: ``NBPERF_ENV`` = a .env file with the Spotify
+previous, filter, radio, search_quality, typed (the /play autocomplete answers, then Enter 1.5 s
+later), repeat (a track played before: the persistent store), filter_next (a skip with filters
+on to a track that is not on disk yet), ac_lag (autocomplete traffic during playback: stalls,
+loop lag). Set NOTEBLOCK_CACHE_DIR to keep the store away from the real one.
+``--warmup`` plays a throwaway track first (a long-running service has warm yt-dlp / JS state).
+Environment: ``NBPERF_ENV`` = a .env file with the Spotify
 credentials, ``NBPERF_CONNECT`` = simulated voice connect seconds (default 1.0).
 """
 
@@ -482,6 +486,71 @@ async def run_scenario(rig: Rig, name: str) -> dict:
             await asyncio.sleep(0.02)
         out.update(filter_apply_s=round(time.perf_counter() - t0, 2))
         out["filter_swap_was_file"] = bool(rig.player.cache.path(rig.player.current))
+    elif name == "typed":
+        from noteblock.autocomplete import PlayAutocomplete
+
+        ac = rig.bot.autocomplete = PlayAutocomplete(rig.bot)
+        t0 = time.perf_counter()
+        words = YT_QUERY.split()
+        for i in range(3, len(YT_QUERY) + 1, 4):  # keystrokes, 150 ms apart
+            asyncio.ensure_future(ac.choices(42, YT_QUERY[:i]))
+            await asyncio.sleep(0.15)
+        choices = await ac.choices(42, YT_QUERY)
+        t_choices = time.perf_counter() - t0
+        await asyncio.sleep(1.5)  # the user looks at the list and presses Enter
+        first_choice = choices[0]
+        tracks, t_lookup, t_first = await rig.play(first_choice.value)
+        out.update(
+            choices=len(choices),
+            top=first_choice.name,
+            autocomplete_s=round(t_choices, 2),
+            enter_resolve_s=round(t_lookup, 2),
+            enter_to_audio_s=round(t_first, 2),
+            words=len(words),
+        )
+        ac.stop()
+    elif name == "repeat":  # a track played before (and cached in the persistent store)
+        player = rig.make_player()
+        await rig.play(YT_URL)
+        await asyncio.sleep(14)  # downloaded into the store by now
+        await player.destroy()
+        rig.player = None
+        rig.guild.voice_client = rig.vc = FakeVoiceClient(rig.guild, rig.loop)
+        sources._LOOKUPS.clear()
+        mark = len(rig.logs.lines)
+        tracks, t_lookup, t_first = await rig.play(YT_URL)
+        out.update(resolve_s=round(t_lookup, 2), first_audio_s=round(t_first, 2))
+    elif name == "filter_next":  # filters on: skip to a queued track that still has to be streamed
+        from noteblock.filters import NO_FILTERS
+
+        player = rig.make_player()
+        await player.set_filters(NO_FILTERS.with_(bass=8))
+        await rig.play(YT_URL)
+        await rig.play(YT_URL2)
+        # too early for the next track to be on disk (NBPERF_NEXT_DELAY seconds)
+        await asyncio.sleep(float(os.getenv("NBPERF_NEXT_DELAY", "1.2")))
+        out["next_cached"] = bool(player.upcoming and player.cache.path(player.upcoming[0]))
+        out["spare"] = getattr(player, "_spare", None) is not None
+        out["before_skip"] = tree_rss_mb()
+        rig.vc.arm()
+        t0 = time.perf_counter()
+        player.skip()
+        first = await rig.wait_first()
+        out.update(skip_to_audio_s=round(first - t0, 2))
+    elif name == "ac_lag":  # autocomplete traffic and speculation while a track plays
+        from noteblock.autocomplete import PlayAutocomplete
+
+        ac = rig.bot.autocomplete = PlayAutocomplete(rig.bot)
+        await rig.play(YT_URL)
+        await asyncio.sleep(6)
+        rig.lag.reset()
+        rig.vc.stalls.clear()
+        texts = MULTI_TEXT + [YT_QUERY, SPOTIFY_QUERY]
+        for i in range(24):  # a user typing something new every 0.8 s for ~20 s
+            asyncio.ensure_future(ac.choices(7 + i % 3, texts[i % len(texts)] + f" {i}"))
+            await asyncio.sleep(0.8)
+        out["position_s"] = round(rig.player.position, 1)
+        ac.stop()
     elif name == "radio":
         player = rig.make_player()
         t0 = time.perf_counter()

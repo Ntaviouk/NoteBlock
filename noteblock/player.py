@@ -29,7 +29,9 @@ from .sources import (
     SourceError,
     Track,
     YouTubeBlockedError,
+    fast_refused,
     is_youtube_query,
+    note_fast_refused,
     private_cookie_copy,
     youtube_blocked_until,
     ytdlp_cli_args,
@@ -67,6 +69,7 @@ STICKY_COOLDOWN = 15.0  # seconds between two such moves of one server's panel
 LOOKAHEAD = 3  # queued tracks whose lookup is started in the background
 LOOKAHEAD_CONCURRENCY = 2  # lookups of those that run at the same time
 CACHE_AHEAD = 2  # queued tracks whose audio is downloaded ahead (the first one first)
+SPARE_TTL = 10 * 60  # seconds an idle spare FFmpeg (see GuildPlayer._keep_spare) may wait
 ARM_ATTEMPTS = 2  # tries to open the next track ahead of its turn before leaving it to the turn
 
 
@@ -345,7 +348,15 @@ class WarmFFmpeg:
 
     TTL = 30.0  # seconds a process that nobody took waits before it is stopped
 
-    def __init__(self, *, copy: bool, bitrate: int, filters: FilterSet = NO_FILTERS) -> None:
+    def __init__(
+        self,
+        *,
+        copy: bool,
+        bitrate: int,
+        filters: FilterSet = NO_FILTERS,
+        ttl: float | None = None,
+    ) -> None:
+        self.bitrate, self.filters = bitrate, filters
         try:
             _CommandProbe(
                 io.BytesIO(),
@@ -363,7 +374,9 @@ class WarmFFmpeg:
         self._dead = False
         self._thread = threading.Thread(target=self._spawn, daemon=True, name="noteblock-warm")
         self._thread.start()
-        self._expiry = threading.Timer(self.TTL, self.discard)  # the track may never be played
+        self._expiry = threading.Timer(
+            ttl or self.TTL, self.discard
+        )  # the track may never be played
         self._expiry.daemon = True
         self._expiry.start()
 
@@ -382,6 +395,11 @@ class WarmFFmpeg:
                 self._process = process
                 return
         stop_process(process)
+
+    @property
+    def dead(self) -> bool:
+        """Whether it was discarded (or has expired): it can't be taken any more."""
+        return self._dead
 
     def take(self, command: list[str]) -> subprocess.Popen | None:
         """The waiting process if ``command`` is what it was started with, else None."""
@@ -514,6 +532,8 @@ def direct_source(
         headers,
         not_before=time.time() + wait if wait else 0.0,
         size=size if isinstance(size, int) and size > 0 else None,
+        hedge=True,
+        eager=True,
     )
     if native and native_ok(track, filters):
         return WebmAudio(
@@ -632,7 +652,9 @@ class StartTimings:
     def __init__(self) -> None:
         self.begin = self._last = time.monotonic()
         self.parts = dict.fromkeys(self.STAGES, 0.0)
-        self.wait = 0.0  # seconds the site asked to wait; it passes while FFmpeg starts
+        self.wait = (
+            0.0  # seconds the site asked to wait (the download starts at once, see HttpStream)
+        )
 
     def mark(self, stage: str) -> None:
         """The time since the previous mark belongs to ``stage``."""
@@ -643,7 +665,7 @@ class StartTimings:
     def line(self, title: str, label: str, via: str) -> str:
         parts = [f"{name} {seconds:.1f}s" for name, seconds in self.parts.items()]
         if self.wait:
-            parts.append(f"site wait {self.wait:.1f}s")
+            parts.append(f"site asked to wait {self.wait:.1f}s")
         total = time.monotonic() - self.begin
         return f"{label} {title} ({via}): {', '.join(parts)}, total {total:.1f}s"
 
@@ -704,6 +726,9 @@ class GuildPlayer:
         self._armed: tuple[Track, PacketAudio] | None = None
         self._arming: tuple[Track, asyncio.Task] | None = None
         self._arm_failures: dict[str, int] = {}  # Track.uid -> attempts that didn't produce audio
+        # An FFmpeg already started (waiting on its stdin) with the live filters, for the next
+        # track that has to be streamed through FFmpeg: starting one takes 0.7-1 s on the phone.
+        self._spare: WarmFFmpeg | None = None
         # The latest "Now playing" panel: the only one with working buttons (see panel.py).
         self.panel: Panel | None = None
         self.filters = NO_FILTERS  # live audio filters of this session (see set_filters)
@@ -737,6 +762,11 @@ class GuildPlayer:
     def settings(self) -> GuildSettings:
         store = getattr(self.bot, "settings", None)
         return store.get(self.guild.id) if store is not None else DEFAULTS
+
+    @property
+    def opening(self) -> bool:
+        """Whether a track is being opened (it comes first: background work waits)."""
+        return self._opening > 0
 
     @property
     def upcoming(self) -> list[Track]:
@@ -828,6 +858,7 @@ class GuildPlayer:
         keep = [t for t in (previous, self.current, *ahead) if t is not None]
         self.cache.sync(keep, want)
         self._arm(head)
+        self._keep_spare(head)
         window = self.upcoming[:LOOKAHEAD]
         ids = {t.uid for t in window}
         for uid in [u for u in self._lookups if u not in ids]:
@@ -838,10 +869,46 @@ class GuildPlayer:
             if track.uid in self._prefetched:
                 continue
             self._prefetched.add(track.uid)
-            if not track.fresh:
+            if track.needs_lookup:
                 task = asyncio.create_task(self._prefetch(track), name=f"lookup-{track.uid}")
                 self._lookups[track.uid] = task
                 task.add_done_callback(functools.partial(self._prefetch_done, track.uid))
+
+    def _keep_spare(self, head: Track | None) -> None:
+        """Keep one idle FFmpeg ready while filters are on and the queue's head will have to be
+        streamed through FFmpeg (it isn't on disk); stop it when that stops being true."""
+        vc = self.guild.voice_client
+        bitrate = self._bitrate(vc) if isinstance(vc, discord.VoiceClient) else None
+        need = (
+            bitrate is not None
+            and not self._closed
+            and self.filters.active
+            and head is not None
+            and not self.radio_on
+            and not head.stored
+            and self.cache.path(head) is None
+        )
+        spare = self._spare
+        if spare is not None and (
+            not need or spare.dead or spare.filters != self.filters or spare.bitrate != bitrate
+        ):
+            self._spare = None
+            spare.discard()
+            spare = None
+        if need and spare is None:
+            try:
+                self._spare = WarmFFmpeg(
+                    copy=False, bitrate=bitrate, filters=self.filters, ttl=SPARE_TTL
+                )
+            except Exception as e:  # an optimisation, never a reason to fail
+                log.debug("Couldn't start a spare FFmpeg: %s", e)
+
+    def _take_spare(self) -> WarmFFmpeg | None:
+        spare, self._spare = self._spare, None
+        if spare is not None and (spare.dead or spare.filters != self.filters):
+            spare.discard()
+            return None
+        return spare
 
     def _arm(self, head: Track | None) -> None:
         """Open the queue's head from its cached file ahead of its turn (once the file exists)."""
@@ -919,6 +986,9 @@ class GuildPlayer:
         tasks = list(self._lookups.values())
         self._lookups.clear()
         self._drop_armed()
+        if self._spare is not None:
+            self._spare.discard()
+            self._spare = None
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
@@ -1120,6 +1190,9 @@ class GuildPlayer:
             if await self._buffered(source):
                 timings.mark("first audio")
                 log.info(timings.line(track.title, label, via))
+                if (ahead := track.warm) is not None:  # nothing to start FFmpeg for
+                    track.warm = None
+                    ahead.discard()
                 return source
             log.warning("Cached audio of %r is unusable; streaming it instead", track.title)
             self.cache.discard(track)
@@ -1158,6 +1231,8 @@ class GuildPlayer:
             return warm
         if not (is_youtube_query(track.query) or direct_kind(track.info) == "http"):
             return None
+        if (spare := self._take_spare()) is not None:  # started long ago: no waiting at all
+            return spare
         copy = track.acodec == "opus" if track.fresh else True
         try:
             return WarmFFmpeg(copy=copy, bitrate=self._bitrate(vc), filters=self.filters)
@@ -1181,7 +1256,7 @@ class GuildPlayer:
             if not direct_kind(track.info):
                 break
             problem: object = "no audio"
-            refused = False
+            refused, status = False, None
             try:
                 for native in (True, False):  # a source that isn't playable natively: FFmpeg
                     source = await asyncio.to_thread(
@@ -1204,10 +1279,12 @@ class GuildPlayer:
                         break
                 error = getattr(getattr(source, "http", None), "error", None)
                 problem = error or problem
-                refused = getattr(error, "status", None) in (401, 403, 404, 410)
+                status = getattr(error, "status", None)
+                refused = status in (401, 403, 404, 410)
             except Exception as e:
                 problem = e
-                refused = getattr(e, "status", None) in (401, 403, 404, 410)
+                status = getattr(e, "status", None)
+                refused = status in (401, 403, 404, 410)
             log.warning("Direct stream of %r failed (%s)", track.title, problem)
             if timings is not None:
                 timings.mark("direct failed")
@@ -1215,6 +1292,8 @@ class GuildPlayer:
                 break
             # A refused URL: look the track up again with yt-dlp's default clients (a different
             # client gives a different URL), don't reuse the refused one.
+            if status in (401, 403) and not track.plain and not fast_refused():
+                note_fast_refused()  # the next tracks skip the client that is refused now
             track.invalidate()
             try:
                 if track.plain:

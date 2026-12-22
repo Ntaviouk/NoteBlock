@@ -15,9 +15,11 @@
 - [Features](#features)
 - [Commands](#commands)
   - [The Now playing panel](#the-now-playing-panel)
+  - [Persistent audio cache](#persistent-audio-cache)
   - [Settings](#settings)
   - [Audio filters](#audio-filters)
   - [Radio](#radio)
+  - [Suggestions while typing](#suggestions-while-typing)
 - [Supported sources](#supported-sources)
 - [Project structure](#project-structure)
 - [Requirements](#requirements)
@@ -59,7 +61,7 @@
 
 | Command | Description |
 |---|---|
-| `/play <link or query>` | Adds a track, album, playlist or an artist's top 10 tracks to the queue. You must be in a voice channel. The bot joins it and starts playback. |
+| `/play <link or query>` | Adds a track, album, playlist or an artist's top 10 tracks to the queue. You must be in a voice channel. The bot joins it and starts playback. While you type a song name the box offers up to 8 songs ("Artist - Title (m:ss)"); see [Suggestions while typing](#suggestions-while-typing). |
 | `/pause` | Pauses the current track. |
 | `/resume` | Resumes a paused track. |
 | `/previous` | Restarts the current track if it has played for more than 5 seconds, otherwise goes back to the previous track. |
@@ -114,6 +116,12 @@ Long titles are shortened with `...`. Retro lines with East Asian or other wide 
 The buttons under the panel are labelled `|<< Prev`, `|| Pause` (it turns into `> Play`), `>>| Next` and `[] Stop` (`<< Prev` and `>> Next` for radio), or just `|<<`, `||`, `>>|` and `[]` with the `symbols` setting. Only members who are in the bot's voice channel can use them; everyone else gets a private hint. Only the latest panel of a server has buttons: when a new panel appears, the track ends, or the bot stops or leaves, the previous panel is edited into a static record (STOPPED or FINISHED) without buttons. The buttons keep working after a bot restart as long as the message still has them: a press on a panel with nothing playing answers "Nothing is playing." and removes the buttons. A paused track is never disconnected for idleness.
 
 All commands are guild-only (they are not available in DMs). The bot's reply messages are written in English; they are string literals in `noteblock/bot.py`, `noteblock/panel.py`, `noteblock/styles.py`, `noteblock/player.py` and `noteblock/sources.py`.
+
+### Persistent audio cache
+
+Every track the bot downloads for `/skip`, `/previous` and seeking is kept after it has been played, in `~/.cache/noteblock/audio` (`NOTEBLOCK_CACHE_DIR`), under the name of its video (`youtube-<id>.webm`). A small `index.json` remembers what each file is (title, artist, duration, codec) and which queries led to it: a song name you typed, a Spotify track. Playing any of them again, in this session or after a restart, therefore needs no lookup and no download: it starts from disk (about 0.05 s for WebM/Opus, which is read in Python without FFmpeg). The panel shows the same title as before; a Spotify track keeps its "Artist - Name" title.
+
+The store is capped by `AUDIO_CACHE_MB` (default 500). When a download needs room the least recently used files are deleted first; files that a server is using right now (previous, current, next tracks) are never deleted, and a download that doesn't fit isn't made. Nothing is stored when the disk has less than 1 GB free. The temp files of a server (`$TMPDIR/noteblock-cache`, only used if the store is off or a track has no video id) are still wiped at startup; the store is not. A damaged file is deleted when it fails to play and the track is streamed instead. To clear the cache, stop the bot and delete the directory.
 
 ### Settings
 
@@ -195,6 +203,12 @@ How it fits with the music queue:
 - `/skip` and `/previous` go to the next and the previous station, `/pause` and `/resume` pause the stream, and `/filter` works as with music.
 - If a station stops or does not answer within about 10 seconds, the bot says so and moves on to another station. After 3 failures in a row it stops the radio. The dropdown lists are not saved: after a bot restart the old radio panel loses its buttons and answers "Radio is off.".
 
+### Suggestions while typing
+
+The `query` box of `/play` has an autocomplete. Once three characters are typed (and a moment passes without another keystroke) it lists up to 8 songs from YouTube Music's "songs" search as `Artist - Title (m:ss)`, followed by `Search: <your text>` to search the text as it is (the way `/play` always worked, including the Spotify match). A pasted link is offered back unchanged. Choosing a song sends a `ytm:<video id>` value that `/play` understands, so no second search happens.
+
+While you choose, the bot already looks up the top song (or the pasted YouTube / Spotify track link) in the background, so that `/play` finds the stream resolved and starts about a second sooner. This is bounded: one such lookup per person, one at a time over all servers, never while a track is being opened, only the newest wish counts, and nothing happens while YouTube has the bot on hold. `NOTEBLOCK_YTMUSIC=0` turns the suggestions off too (the box then offers the text itself).
+
 ## Supported sources
 
 | Input | How it is handled |
@@ -232,6 +246,8 @@ Limits and behavior:
 ├── noteblock/
 │   ├── __init__.py
 │   ├── __main__.py           # Entry point (python -m noteblock)
+│   ├── audiostore.py         # Persistent audio store (LRU, index.json): tracks played before start from disk
+│   ├── autocomplete.py       # /play suggestions while typing and the speculative lookup of the top one
 │   ├── bot.py                # Bot class, slash commands, voice state handling
 │   ├── filters.py            # Audio filters: settings and the FFmpeg filter chain
 │   ├── panel.py              # Now playing panel: live updates, sticky re-send, buttons
@@ -325,7 +341,8 @@ The bot reads its configuration from environment variables. For local runs they 
 | `POT_PROVIDER_URL` | No | Base URL of the PO token provider. Set to `http://127.0.0.1:4416` in the Docker image, where the provider is started automatically; empty (the default when running locally) means yt-dlp's own defaults. See [YouTube PO tokens](#youtube-po-tokens). |
 | `YTDLP_PLAYER_CLIENTS` | No | Comma-separated YouTube player clients (`default` = yt-dlp's own choice for the session). With `POT_PROVIDER_URL` set the default is `default,mweb`. Without a provider and without cookies the default is `visionos`, which skips yt-dlp's JavaScript challenge and halves lookup time (on failure the lookup is retried with yt-dlp's defaults); set `default` to turn that off. |
 | `NOTEBLOCK_DATA_DIR` | No | Where the per-server settings (`settings.json`) are kept (default `~/.local/share/noteblock`). |
-| `AUDIO_CACHE_MB` | No | Disk space for the per-server audio cache (default 200, `0` turns it off). The previous, current and next two tracks are kept as files in the temp directory so `/skip` and going back start instantly; the files are deleted when the bot leaves the channel and at startup. |
+| `AUDIO_CACHE_MB` | No | Disk space for the audio cache (default 500, `0` turns it off). The previous, current and next two tracks of every server are downloaded so `/skip` and going back start instantly. The finished files stay in a persistent store (see [Persistent audio cache](#persistent-audio-cache)); the least recently used ones are removed when the limit is reached. |
+| `NOTEBLOCK_CACHE_DIR` | No | Where that store lives (default `~/.cache/noteblock/audio`; on the phone `/root` is persistent inside proot). |
 | `NOTEBLOCK_YTMUSIC` | No | `0` turns off the YouTube Music search that finds the video of a Spotify track or song name (the bot then uses yt-dlp's `ytsearch1:` as before). On by default; after three failures in a row it pauses itself for five minutes. |
 
 Global slash command sync can take up to an hour. If `DEV_GUILD_ID` is set, commands are synced to that server immediately. This is convenient during development, but the commands are then registered only on that server. Leave the variable empty in production.
@@ -493,6 +510,8 @@ Web forms (such as the Heroku Dashboard) can turn the tabs in `cookies.txt` into
 Paste the result into `YTDLP_COOKIES_B64` (for example `heroku config:set YTDLP_COOKIES_B64="..."`). To check that the cookies loaded, look in the Heroku logs (`heroku logs --tail`) for the line `YouTube cookies loaded: N cookies (M malformed lines dropped), auth cookies present: yes`. A warning there means no cookies were parsed or the login cookies (`SID`, `__Secure-3PSID`, `LOGIN_INFO`) are missing, so export the file again while logged in to YouTube.
 
 <a id="youtube-po-tokens"></a>
+**A first track takes 8-10 seconds to start (log: `direct failed ... site asked to wait 3.4s`).** Now and then YouTube refuses (HTTP 403) the stream URL of the fast player client; the track is then looked up again with yt-dlp's default clients, which takes about 4 s on a phone, and the new URL carries an "available_at" time a few seconds ahead (yt-dlp sleeps for it). Three things shorten this: (1) a stream no longer waits for that time, it asks at once and waits only if the first answer is a refusal (the data was identical in every check on the phone); (2) after such a refusal the default clients are used for the next 10 minutes (log: `The fast YouTube client's URLs are refused`), so the other tracks skip the refused attempt; (3) the first request of a stream is sent a second time, on a second connection, if the first answer takes more than 0.4 s, which removes the occasional 1 s stall of a slow first response.
+
 **YouTube PO tokens.**
 YouTube checks that a client is a real browser by asking for a *PO token* (proof of origin) in addition to cookies; requests from data-center IP addresses without one are often answered with "Sign in to confirm you're not a bot". yt-dlp can't create these tokens by itself, so it supports provider plugins. NoteBlock uses [bgutil-ytdlp-pot-provider](https://github.com/Brainicism/bgutil-ytdlp-pot-provider), the plugin that yt-dlp's [PO Token Guide](https://github.com/yt-dlp/yt-dlp/wiki/PO-Token-Guide) recommends:
 
