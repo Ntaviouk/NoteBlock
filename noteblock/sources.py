@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import collections
 import contextlib
 import contextvars
 import functools
@@ -21,7 +22,7 @@ import urllib.request
 import uuid
 from collections.abc import Iterable
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 from urllib.parse import parse_qs, urlparse
 
 import aiohttp
@@ -156,6 +157,17 @@ _BACKGROUND: contextvars.ContextVar[bool] = contextvars.ContextVar(
 )
 
 
+# Account cookies (YTDLP_COOKIES_MODE): "fallback" (default) sends them only for a video that asks
+# for a sign-in (age limit etc.), "always" for every extraction, "off" never.
+COOKIES_MODES = ("fallback", "always", "off")
+COOKIES_NEEDED_TTL = 24 * 60 * 60  # a video that needed the cookies goes straight to them this long
+COOKIES_MAX_PER_HOUR = 20  # default of YTDLP_COOKIES_MAX_PER_HOUR
+_NEEDS_COOKIES: TTLCache[bool] = TTLCache(256)  # video id -> True: only resolves with cookies
+_SIGNIN_BY_BACKGROUND: TTLCache[bool] = TTLCache(256)  # sign-in seen only by a speculative lookup
+_cookie_uses: collections.deque[float] = collections.deque()  # time.monotonic() of each use
+_cookie_uses_lock = threading.Lock()
+
+
 class YouTubeSignInError(SourceError):
     """YouTube wants a sign-in for this one video; other videos are not affected."""
 
@@ -183,6 +195,7 @@ def _note_signin(video_id: str, *, confirmed: bool) -> bool:
     """
     _SIGNIN_VIDEOS.put(video_id, True, SIGNIN_VIDEO_TTL)
     if _BACKGROUND.get():
+        _SIGNIN_BY_BACKGROUND.put(video_id, True, SIGNIN_VIDEO_TTL)
         log.info("YouTube asked for a sign-in on video %s (background lookup)", video_id)
         return False
     with _block_lock:
@@ -202,6 +215,10 @@ def _note_signin(video_id: str, *, confirmed: bool) -> bool:
 def reset_signin_state() -> None:
     """Forget the sign-in bookkeeping (tests)."""
     _SIGNIN_VIDEOS.clear()
+    _SIGNIN_BY_BACKGROUND.clear()
+    _NEEDS_COOKIES.clear()
+    with _cookie_uses_lock:
+        _cookie_uses.clear()
     with _block_lock:
         _signin_seen.clear()
 
@@ -308,17 +325,80 @@ def _cookie_file() -> str | None:
     return f.name
 
 
+def cookies_mode() -> str:
+    """``YTDLP_COOKIES_MODE``: "fallback" (default), "always" or "off"."""
+    mode = (os.getenv("YTDLP_COOKIES_MODE") or "").strip().lower()
+    if mode and mode not in COOKIES_MODES:
+        log.warning("YTDLP_COOKIES_MODE=%r is not one of %s; using fallback", mode, COOKIES_MODES)
+        return "fallback"
+    return mode or "fallback"
+
+
 def load_cookies() -> str | None:
-    """Load the YouTube cookies now (logging the result); later calls reuse the same file."""
-    return _cookie_file()
+    """Load the YouTube cookies now (logging the result); later calls reuse the same file.
+
+    With ``YTDLP_COOKIES_MODE=off`` nothing is loaded (and no file is written).
+    """
+    if cookies_mode() == "off":
+        log.info("YouTube cookies are turned off (YTDLP_COOKIES_MODE=off)")
+        return None
+    cookies = _cookie_file()
+    if cookies and cookies_mode() == "fallback":
+        log.info("Account cookies are used only for videos that ask for a sign-in")
+    return cookies
 
 
-def private_cookie_copy(directory: str) -> str | None:
-    """A copy of the cookies inside ``directory``, or None if none are configured.
+def _normal_cookie_file() -> str | None:
+    """The cookie file for ordinary extractions: only in ``always`` mode."""
+    return _cookie_file() if cookies_mode() == "always" else None
+
+
+def cookie_fallback_enabled() -> bool:
+    """Whether a video that asks for a sign-in may be retried with the account cookies."""
+    return cookies_mode() == "fallback" and bool(_cookie_file())
+
+
+def needs_cookies(video_id: str | None) -> bool:
+    """Whether ``video_id`` was resolved with the account cookies recently (it needs them)."""
+    return bool(video_id) and cookie_fallback_enabled() and bool(_NEEDS_COOKIES.get(video_id))
+
+
+def _cookie_limit() -> int:
+    try:
+        return max(int(os.getenv("YTDLP_COOKIES_MAX_PER_HOUR") or COOKIES_MAX_PER_HOUR), 0)
+    except ValueError:
+        return COOKIES_MAX_PER_HOUR
+
+
+def _take_cookie_slot() -> bool:
+    """Count one cookie extraction; False if ``YTDLP_COOKIES_MAX_PER_HOUR`` is used up."""
+    now = time.monotonic()
+    with _cookie_uses_lock:
+        while _cookie_uses and now - _cookie_uses[0] > 3600:
+            _cookie_uses.popleft()
+        if len(_cookie_uses) >= _cookie_limit():
+            return False
+        _cookie_uses.append(now)
+        return True
+
+
+def private_cookie_copy(directory: str, *, page_url: str | None = None) -> str | None:
+    """A copy of the cookies inside ``directory``, or None if none are to be used.
 
     yt-dlp writes the cookie jar back on exit and YouTube rotates cookies, so every consumer except
     the in-process extraction gets its own copy and can never overwrite the shared file.
+
+    Without ``page_url`` the copy is made whenever cookies are configured (and not turned off). With
+    it (a download process that extracts by itself) only in ``always`` mode, or in ``fallback`` mode
+    for a video that is known to need them.
     """
+    mode = cookies_mode()
+    if mode == "off" or (
+        page_url is not None
+        and mode == "fallback"
+        and not needs_cookies(youtube_video_id(page_url))
+    ):
+        return None
     shared = _cookie_file()
     if not shared:
         return None
@@ -360,7 +440,7 @@ def note_fast_refused() -> None:
 
 def uses_fast_clients() -> bool:
     """Whether lookups use ``FAST_PLAYER_CLIENTS`` (and fall back to yt-dlp's defaults)."""
-    return not (pot_provider_url() or _configured_clients() or _cookie_file())
+    return not (pot_provider_url() or _configured_clients() or _normal_cookie_file())
 
 
 def youtube_extractor_args(*, fast: bool = True) -> dict[str, dict[str, list[str]]]:
@@ -509,8 +589,15 @@ def _ydl(opts: dict):
 
 
 def _ydl_opts(
-    *, flat: bool, limit: int = MAX_PLAYLIST_TRACKS, fast: bool = True, plain: bool = False
+    *,
+    flat: bool,
+    limit: int = MAX_PLAYLIST_TRACKS,
+    fast: bool = True,
+    plain: bool = False,
+    cookies: str | None = None,
 ) -> dict:
+    """Options of an extraction. ``cookies`` is a private cookie file (see _extract_with_cookies);
+    otherwise the account cookies are only included in ``always`` mode."""
     opts = {
         "format": PLAIN_AUDIO_FORMAT if plain else AUDIO_FORMAT,
         "quiet": True,
@@ -525,14 +612,17 @@ def _ydl_opts(
     if flat:
         opts["extract_flat"] = "in_playlist"
         opts["playlistend"] = limit
-    if cookies := _cookie_file():
+    if cookies := cookies or _normal_cookie_file():
         opts["cookiefile"] = cookies
     if extractor_args := youtube_extractor_args(fast=fast):
         opts["extractor_args"] = extractor_args
     return opts
 
 
-BOT_CHECK_RE = re.compile(r"sign in to confirm|not a bot", re.IGNORECASE)
+BOT_CHECK_RE = re.compile(
+    r"sign in to confirm|not a bot|inappropriate for some users|age[- ]?(?:gate|restrict)",
+    re.IGNORECASE,
+)
 YOUTUBE_ERROR_ID_RE = re.compile(r"\[youtube[^\]]*\]\s+([\w-]{11}):")
 # yt-dlp appends long how-to-pass-cookies advice (with GitHub links) to some errors.
 ERROR_ADVICE_RE = re.compile(r"\s+(?:Use --cookies|See\s+https?://).*", re.DOTALL)
@@ -672,6 +762,68 @@ async def _extract_new(
     return info
 
 
+def _extract_with_cookies(video_id: str, *, plain: bool, quiet_errors: bool) -> dict | None:
+    """Extract one video with the account cookies (blocking); None if it still fails.
+
+    Uses a fresh ``YoutubeDL`` under the cookie lock with a private copy of the cookies, so yt-dlp
+    can't overwrite the shared file. The default clients are used: the fast one ignores cookies.
+    """
+    url = f"https://www.youtube.com/watch?v={video_id}"
+    with tempfile.TemporaryDirectory(prefix="noteblock-cookies-") as directory:
+        copy = private_cookie_copy(directory)
+        if not copy:
+            return None
+        opts = _ydl_opts(flat=False, fast=False, plain=plain, cookies=copy)
+        if quiet_errors:
+            opts["logger"] = _SILENT
+        try:
+            with _ydl(opts) as ydl:
+                info = ydl.extract_info(url, download=False)
+        except yt_dlp.utils.DownloadError as e:
+            log.info(
+                "Video %s also failed with the account cookies (%s)", video_id, _short_error(e)
+            )
+            return None
+    return info or None
+
+
+async def _cookie_extract(
+    video_id: str, *, plain: bool, quiet_errors: bool
+) -> dict | Literal[False] | None:
+    """Retry ``video_id`` with the account cookies, within ``YTDLP_COOKIES_MAX_PER_HOUR``.
+
+    Returns the info, None if it failed with them too, or False if the hourly limit is used up.
+
+    On success the video is remembered as needing them. Nothing here counts towards the breaker or
+    the per-video sign-in cache.
+    """
+    if not _take_cookie_slot():
+        log.info(
+            "Account cookie limit reached (%d per hour); skipping video %s",
+            _cookie_limit(),
+            video_id,
+        )
+        return False
+    info = await asyncio.to_thread(
+        _extract_with_cookies, video_id, plain=plain, quiet_errors=quiet_errors
+    )
+    if info is None:
+        _NEEDS_COOKIES.pop(video_id)
+        return None
+    log.info("Used account cookies for age-restricted video %s", video_id)
+    _NEEDS_COOKIES.put(video_id, True, COOKIES_NEEDED_TTL)
+    _SIGNIN_VIDEOS.pop(video_id)
+    _SIGNIN_BY_BACKGROUND.pop(video_id)
+    with _block_lock:
+        _signin_seen.pop(video_id, None)
+    return info
+
+
+def _as_result(query: str, info: dict) -> dict:
+    """``info`` of a video in the shape ``yt-dlp`` would have given for ``query``."""
+    return {"entries": [info]} if query.startswith("ytsearch") else info
+
+
 async def _extract_uncached(
     query: str,
     *,
@@ -690,7 +842,26 @@ async def _extract_uncached(
     youtube = is_youtube_query(query)
     if youtube and youtube_blocked():
         raise YouTubeBlockedError
-    if youtube and (video_id := youtube_video_id(query)) and _SIGNIN_VIDEOS.get(video_id):
+    video_id = youtube_video_id(query) if youtube else None
+    # Cookies are for a user's request for a video that asked for a sign-in; speculative lookups
+    # (autocomplete, look-ahead, warm-up) never use them, only what was resolved with them.
+    may_use_cookies = not flat and not _BACKGROUND.get() and cookie_fallback_enabled()
+    cookies_tried = False
+    if video_id and (
+        needs_cookies(video_id) or (_SIGNIN_BY_BACKGROUND.get(video_id) and may_use_cookies)
+    ):
+        # Known to need the cookies, or only a speculative lookup saw its sign-in check: this is
+        # the user's request, so the cookies get their one try.
+        if not may_use_cookies:
+            raise YouTubeSignInError
+        cookies_tried = True
+        result = await _cookie_extract(video_id, plain=plain, quiet_errors=quiet_errors)
+        if result:
+            return _as_result(query, result)
+        _SIGNIN_BY_BACKGROUND.pop(video_id)
+        if result is False:  # over the hourly limit: skip it like any sign-in check
+            raise YouTubeSignInError
+    if video_id and _SIGNIN_VIDEOS.get(video_id):
         raise YouTubeSignInError
     retried = False
     try:
@@ -715,7 +886,14 @@ async def _extract_uncached(
             await asyncio.to_thread(check_pot_provider, quiet=True)
         if BOT_CHECK_RE.search(msg):
             found = YOUTUBE_ERROR_ID_RE.search(msg)
-            video_id = found.group(1) if found else youtube_video_id(query) or query
+            video_id = found.group(1) if found else video_id or query
+            if may_use_cookies and not cookies_tried and VIDEO_ID_RE.match(video_id):
+                result = await _cookie_extract(video_id, plain=plain, quiet_errors=quiet_errors)
+                if result:
+                    return _as_result(query, result)
+                if result is False:  # over the hourly limit: this video only, never the breaker
+                    _SIGNIN_VIDEOS.put(video_id, True, SIGNIN_VIDEO_TTL)
+                    raise YouTubeSignInError from e
             if _note_signin(video_id, confirmed=retried):
                 raise YouTubeBlockedError from e
             raise YouTubeSignInError from e

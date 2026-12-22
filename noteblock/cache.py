@@ -157,7 +157,8 @@ def _download_ytdlp(track: Track, work: str, cancelled: threading.Event) -> str 
     try:
         info_file = os.path.join(work, "info.json")
         with open(info_file, "w", encoding="utf-8") as f:
-            json.dump(track.info, f)  # pre-signed URLs: no cookies needed
+            # pre-signed URLs; a cookie session's headers/cookies are part of the info
+            json.dump(track.info, f)
         errors = open(os.path.join(work, "stderr.txt"), "wb")  # noqa: SIM115
         proc = subprocess.Popen(
             [

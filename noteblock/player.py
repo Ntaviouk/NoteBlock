@@ -613,7 +613,8 @@ class YTDLPAudio(BufferedOpusAudio):
             except (OSError, TypeError, ValueError) as e:
                 log.warning("Couldn't write the info file (%s); letting yt-dlp extract again", e)
         if target == [page_url]:
-            cookies = private_cookie_copy(self._workdir)  # never the shared file (see its docs)
+            # never the shared file (see its docs); only for a video that needs the cookies
+            cookies = private_cookie_copy(self._workdir, page_url=page_url)
         self._stderr_file = open(os.path.join(self._workdir, "stderr.txt"), "wb")  # noqa: SIM115
         return subprocess.Popen(
             [sys.executable, "-m", "yt_dlp", *ytdlp_cli_args(cookies, plain=plain), *target],
