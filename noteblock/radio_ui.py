@@ -16,7 +16,7 @@ import discord
 
 from .interactions import SafeErrors, is_expired
 from .panel import Panel, PanelState, _guard, button_labels, clean
-from .radio import LIST_SIZE, RadioError
+from .radio import LIST_SIZE, RadioError, logo_ok
 
 if TYPE_CHECKING:
     from .radio import RadioSession, Station
@@ -108,6 +108,7 @@ class RadioPanel(Panel):
             hist=hist,
             offline=session.offline,
             started_at=started_at,
+            thumbnail=station.favicon if station and logo_ok(station.favicon) else None,
         )
 
     def _show_view(self, state: PanelState) -> None:

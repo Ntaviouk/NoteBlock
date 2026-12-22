@@ -46,6 +46,9 @@ STABLE_AFTER = 30  # seconds a stream must have played for its end not to count 
 # What a station URL (or its HLS playlist) may make FFmpeg open: no file:, concat:, data:...
 PROTOCOLS = "http,https,tcp,tls,crypto"
 STREAM_TIMEOUT = 10  # seconds to wait for the first audio of a station
+LOGO_TIMEOUT = 2  # seconds a station logo gets to prove it is an image
+LOGO_MAX_URL = 2000  # Discord rejects longer image URLs
+LOGO_CACHE_SIZE = 2000  # logo verdicts remembered (URL -> usable)
 
 _HOST = re.compile(r"^[a-z0-9-]+(\.[a-z0-9-]+)*\.radio-browser\.info$")
 
@@ -70,6 +73,46 @@ class RadioError(Exception):
     """The station directory can't be used right now; the message is safe to show."""
 
 
+def logo_url(value: object) -> str:
+    """``value`` if it is a usable http(s) image URL for an embed thumbnail, else ``""``."""
+    url = str(value or "").strip()
+    if not url or len(url) >= LOGO_MAX_URL or url.casefold() in ("null", "none", "undefined"):
+        return ""
+    if not url.lower().startswith(("http://", "https://")) or any(c.isspace() for c in url):
+        return ""
+    return url
+
+
+_logo_verdicts: dict[str, bool] = {}  # URL -> serves an image (filled by check_logo)
+
+
+def logo_ok(url: str) -> bool:
+    """Whether ``url`` was checked and is an image (False while unknown: render without it)."""
+    return bool(url) and _logo_verdicts.get(url, False)
+
+
+async def check_logo(session: aiohttp.ClientSession | None, url: str) -> bool | None:
+    """Fetch only the headers of ``url``; True if 200 and ``image/*``. Cached per URL.
+
+    Returns None when ``url`` was already checked, so callers know nothing changed.
+    """
+    if not url or session is None or url in _logo_verdicts:
+        return None
+    try:
+        async with session.get(
+            url,
+            headers={"User-Agent": USER_AGENT},
+            timeout=aiohttp.ClientTimeout(total=LOGO_TIMEOUT),
+        ) as resp:
+            ok = resp.status == 200 and resp.content_type.startswith("image/")
+    except (aiohttp.ClientError, TimeoutError, ValueError, OSError):
+        ok = False
+    if len(_logo_verdicts) >= LOGO_CACHE_SIZE:
+        _logo_verdicts.pop(next(iter(_logo_verdicts)))
+    _logo_verdicts[url] = ok
+    return ok
+
+
 @dataclass(frozen=True)
 class Station:
     uuid: str
@@ -82,6 +125,7 @@ class Station:
     tags: tuple[str, ...] = ()
     hls: bool = False
     homepage: str = ""
+    favicon: str = ""  # the station's logo URL ("" if none / unusable)
 
     @classmethod
     def from_json(cls, data: dict) -> Station | None:
@@ -106,6 +150,7 @@ class Station:
             tags=tags,
             hls=bool(data.get("hls")),
             homepage=str(data.get("homepage") or "").strip(),
+            favicon=logo_url(data.get("favicon")),
         )
 
     @property
@@ -517,7 +562,13 @@ class RadioSession:
 
     async def _switched(self, station: Station) -> None:
         self._spawn(self.browser.click(station), "click")
+        self._spawn(self._load_logo(station), "logo")
         await self.refresh_panel()
+
+    async def _load_logo(self, station: Station) -> None:
+        """Validate the station's logo in the background; show it once it is known to work."""
+        if await check_logo(self.browser.session, station.favicon) and self.current is station:
+            await self.refresh_panel()
 
     async def refresh_panel(self) -> None:
         panel = self.player.panel
@@ -574,6 +625,7 @@ class RadioSession:
             self.offline = self.browser.offline
             await self.show_panel(reply)
             self._spawn(self.browser.click(station), "click")
+            self._spawn(self._load_logo(station), "logo")
             return station
 
     async def show_panel(self, reply: discord.Message | None) -> None:
@@ -749,5 +801,8 @@ __all__ = [
     "RadioSession",
     "RadioUnavailable",
     "Station",
+    "check_logo",
     "country_params",
+    "logo_ok",
+    "logo_url",
 ]
