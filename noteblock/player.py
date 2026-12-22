@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import atexit
 import collections
 import functools
 import io
@@ -40,6 +41,7 @@ from .streaming import (
     request_headers,
     start_delay,
 )
+from .webm import Unsupported, WebmOpus
 
 if TYPE_CHECKING:
     from .bot import NoteBlock
@@ -52,8 +54,8 @@ EMBED_COLOR = 0x8B5A3C  # note block brown
 MIN_BITRATE, MAX_BITRATE = 64, 256  # kbps bounds for re-encoding to the voice channel's bitrate
 # discord.py's player thread starts its 20 ms clock at the first read(). If the first packets
 # arrive late it sends a burst to catch up and clients drop the start of the track, so collect
-# about a second of audio before playing and keep a read-ahead buffer filled afterwards.
-PREBUFFER_PACKETS = 50  # ~1 s of 20 ms Opus packets
+# about half a second of audio before playing and keep a read-ahead buffer filled afterwards.
+PREBUFFER_PACKETS = 25  # ~0.5 s of 20 ms Opus packets
 READAHEAD_PACKETS = 100  # ~2 s; the most the reader thread runs ahead of the player
 PREBUFFER_TIMEOUT = 20  # seconds to wait for the pre-buffer before playing what has arrived
 FRAME_SECONDS = 0.02  # every Opus packet the voice client sends is 20 ms of audio
@@ -65,16 +67,19 @@ STICKY_COOLDOWN = 15.0  # seconds between two such moves of one server's panel
 LOOKAHEAD = 3  # queued tracks whose lookup is started in the background
 LOOKAHEAD_CONCURRENCY = 2  # lookups of those that run at the same time
 CACHE_AHEAD = 2  # queued tracks whose audio is downloaded ahead (the first one first)
+ARM_ATTEMPTS = 2  # tries to open the next track ahead of its turn before leaving it to the turn
 
 
-class BufferedOpusAudio(discord.FFmpegOpusAudio):
-    """Opus audio with a read-ahead thread and a playback position.
+class PacketAudio(discord.AudioSource):
+    """Opus packets with a read-ahead thread and a playback position.
 
-    Call :meth:`prebuffer` before handing the source to the voice client. ``position`` counts the
-    20 ms packets the voice client has taken, so it stands still while playback is paused.
+    Subclasses produce the packets (:meth:`_produce`). Call :meth:`prebuffer` before handing the
+    source to the voice client. ``position`` counts the 20 ms packets the voice client has taken,
+    so it stands still while playback is paused.
     """
 
-    prebuffer_timeout = PREBUFFER_TIMEOUT  # seconds prebuffer() waits for the first second
+    prebuffer_timeout = PREBUFFER_TIMEOUT  # seconds prebuffer() waits for the first packets
+    _current_error: Exception | None = None
 
     def _init_buffer(self, start: float, filters: FilterSet = NO_FILTERS) -> None:
         self.filters = filters  # what this source was built with (it can't change afterwards)
@@ -87,13 +92,16 @@ class BufferedOpusAudio(discord.FFmpegOpusAudio):
         self._speed = filters.speed  # source seconds carried by one second of output
         self._played = 0  # packets handed to the voice client
 
+    def is_opus(self) -> bool:
+        return True
+
     @property
     def position(self) -> float:
         """Seconds of the track (source time, whatever the filters do to the speed) played."""
         return self._start + self._played * FRAME_SECONDS * self._speed
 
     def prebuffer(self) -> bool:
-        """Block until about a second of audio is buffered; False if the stream gave nothing.
+        """Block until a little audio is buffered; False if the stream gave nothing.
 
         Starts a thread that keeps reading packets ahead of the player. Run it off the event loop.
         """
@@ -103,7 +111,7 @@ class BufferedOpusAudio(discord.FFmpegOpusAudio):
             )
             self._reader.start()
         deadline = time.monotonic() + self.prebuffer_timeout
-        while not self._ready.wait(0.1):
+        while not self._ready.wait(0.05):
             if self._failed() or time.monotonic() >= deadline:
                 break
         return self._packets > 0
@@ -111,6 +119,14 @@ class BufferedOpusAudio(discord.FFmpegOpusAudio):
     def _failed(self) -> bool:
         """Whether the source is known to have no audio coming (don't wait for the timeout)."""
         return False
+
+    def _produce(self) -> bytes:
+        """The next packet, ``b""`` at the end (runs on the read-ahead thread)."""
+        return super().read()
+
+    def _start_reading(self) -> bool:
+        """Get the input ready (on the read-ahead thread); False if there is nothing to read."""
+        return True
 
     def _put(self, data: bytes) -> bool:
         while not self._closing.is_set():
@@ -123,14 +139,19 @@ class BufferedOpusAudio(discord.FFmpegOpusAudio):
 
     def _read_ahead(self) -> None:
         try:
+            if not self._start_reading():
+                self._put(b"")
+                return
             while not self._closing.is_set():
-                data = super().read()
+                data = self._produce()
                 self._packets += bool(data)
                 if not self._put(data) or not data:  # b"" (end of stream) is queued as well
                     return
                 if self._buffer.qsize() >= PREBUFFER_PACKETS:
                     self._ready.set()
         except Exception as e:  # e.g. the pipe broke while reading
+            if self._closing.is_set():  # the source was closed under the reader: expected
+                return
             log.warning("Audio read-ahead failed: %s", e)
             if self._current_error is None:
                 self._current_error = e
@@ -146,7 +167,7 @@ class BufferedOpusAudio(discord.FFmpegOpusAudio):
 
     def _next_packet(self) -> bytes:
         if self._reader is None:
-            return super().read()
+            return self._produce()
         while True:
             try:
                 return self._buffer.get(timeout=0.5)
@@ -160,6 +181,16 @@ class BufferedOpusAudio(discord.FFmpegOpusAudio):
         reader = getattr(self, "_reader", None)
         if reader is not None and reader is not threading.current_thread():
             reader.join(timeout=2)
+
+
+class BufferedOpusAudio(PacketAudio, discord.FFmpegOpusAudio):
+    """:class:`PacketAudio` whose packets come from an FFmpeg process."""
+
+
+# discord.py treats an int (``subprocess.DEVNULL``) as a file to copy FFmpeg's stderr into, which
+# fails ("Write error for ...") and closes the pipe on FFmpeg: a real file object has a fileno.
+DEVNULL = open(os.devnull, "wb")  # noqa: SIM115 - closed at exit
+atexit.register(DEVNULL.close)
 
 
 def channel_bitrate(channel) -> int:
@@ -197,6 +228,100 @@ class FileAudio(BufferedOpusAudio):
         )
 
 
+class WebmAudio(PacketAudio):
+    """Opus audio taken from WebM/Opus data in this process (see ``webm.py``): no FFmpeg at all.
+
+    The source is a cached file or an :class:`HttpStream` of YouTube's Opus format, which the
+    voice connection can send as it is. Starting, seeking and restarting cost milliseconds
+    instead of the second FFmpeg needs to start. Data that isn't in the supported shape sets
+    ``unsupported``; the caller then plays it through FFmpeg.
+    """
+
+    unsupported = False
+
+    def __init__(
+        self,
+        source,
+        *,
+        seekable: bool,
+        start: float = 0.0,
+        filters: FilterSet = NO_FILTERS,
+        stream: HttpStream | None = None,
+        wait: float = 0.0,
+    ) -> None:
+        self._init_buffer(start, filters)
+        self._input = source
+        self._demux = WebmOpus(source, seekable=seekable)
+        self._opened = False
+        self.http = stream  # the network stream, if that is where the data comes from
+        self.wait = wait  # seconds the site asked us to wait before downloading
+        self.prebuffer_timeout = PREBUFFER_TIMEOUT + wait
+        if stream is not None:
+            stream.start()
+
+    def open(self) -> None:
+        """Parse the headers and move to the start; raises ``Unsupported``. Blocking."""
+        if not self._opened:
+            self._opened = True
+            self._demux.open(self._start)
+
+    def _start_reading(self) -> bool:
+        try:
+            self.open()
+        except Unsupported as e:
+            if self.http is not None and self.http.error is None:
+                log.info("Not playing %s natively: %s", self.http.url.split("?")[0], e)
+            self.unsupported = self.http is None or self.http.error is None
+            return False
+        return True
+
+    def _produce(self) -> bytes:
+        return self._demux.read()
+
+    def _failed(self) -> bool:
+        error = self.http is not None and self.http.error is not None
+        return (error or self.unsupported) and not self._packets
+
+    def cleanup(self) -> None:
+        if self.http is not None:
+            self.http.close()  # first: it wakes the reader thread
+        super().cleanup()
+        close = getattr(self._input, "close", None)
+        if close is not None and self.http is None:
+            close()
+
+
+def native_ok(track: Track | None, filters: FilterSet) -> bool:
+    """Whether ``track``'s audio is WebM/Opus that :class:`WebmAudio` can play (no filters)."""
+    if filters.active or track is None or track.acodec != "opus":
+        return False
+    info = track.info or {}
+    return str(info.get("ext") or "") == "webm"
+
+
+def open_file_source(
+    path: str,
+    *,
+    copy: bool,
+    bitrate: int,
+    start: float,
+    filters: FilterSet,
+    native: bool,
+) -> PacketAudio:
+    """A source for the cached file ``path``: read in this process when it is WebM/Opus (and no
+    filter is active), else through FFmpeg. Blocking (opens the file or starts FFmpeg)."""
+    if native and path.endswith(".webm"):
+        f = open(path, "rb")  # noqa: SIM115 - the source closes it
+        source = WebmAudio(f, seekable=True, start=start, filters=filters)
+        try:
+            source.open()
+            return source
+        except (Unsupported, OSError) as e:
+            log.info("Playing %s through FFmpeg: %s", os.path.basename(path), e)
+            f.close()
+    return FileAudio(path, copy=copy, bitrate=bitrate, start=start, filters=filters)
+
+
 class _CommandProbe(discord.FFmpegOpusAudio):
     """Builds the FFmpeg command line discord.py would run, without starting anything."""
 
@@ -229,7 +354,7 @@ class WarmFFmpeg:
                 bitrate=bitrate,
                 before_options=_seek_options(0.0),
                 options=audio_options(filters),
-                stderr=subprocess.DEVNULL,  # a refused stream ends it early: no error noise
+                stderr=DEVNULL,  # a refused stream ends it early: no error noise
             )
         except _CommandProbe.Captured as probe:
             self.command, self._kwargs = probe.command, probe.kwargs
@@ -368,10 +493,12 @@ def direct_source(
     start: float,
     filters: FilterSet,
     warm: WarmFFmpeg | None = None,
-) -> BufferedOpusAudio | None:
+    native: bool = True,
+) -> PacketAudio | None:
     """A source that plays ``track`` without a yt-dlp process, None if its format needs one.
 
-    Blocking (starts FFmpeg): run it off the event loop.
+    WebM/Opus is read in this process (``native``, see :class:`WebmAudio`), everything else goes
+    through FFmpeg. Blocking (starts FFmpeg): run it off the event loop.
     """
     info = track.info
     kind = direct_kind(info)
@@ -388,6 +515,10 @@ def direct_source(
         not_before=time.time() + wait if wait else 0.0,
         size=size if isinstance(size, int) and size > 0 else None,
     )
+    if native and native_ok(track, filters):
+        return WebmAudio(
+            stream, seekable=False, start=start, filters=filters, stream=stream, wait=wait
+        )
     if not wait and warm is None:
         # Learn about a refused URL (HTTP 403) before FFmpeg is started, not from its exit code.
         # With FFmpeg already running (``warm``) there is nothing left to save: the request and
@@ -563,15 +694,16 @@ class GuildPlayer:
         self.current: Track | None = None
         self.history: collections.deque[Track] = collections.deque(maxlen=HISTORY_SIZE)
         self.cache = TrackCache(guild.id, on_change=self._plan, wait_idle=self._wait_idle)
-        self._source: BufferedOpusAudio | None = None  # what the voice client plays now
+        self._source: PacketAudio | None = None  # what the voice client plays now
         self._next = asyncio.Event()
         self._closed = False
         self._keep_history = True  # False: the track that ends is not "played", it went back
         self._swap_lock = asyncio.Lock()
         # The next track's file, already opened in FFmpeg and pre-buffered (it idles on a full
         # pipe), so a skip or a track change only has to hand it to the voice client.
-        self._armed: tuple[Track, BufferedOpusAudio] | None = None
+        self._armed: tuple[Track, PacketAudio] | None = None
         self._arming: tuple[Track, asyncio.Task] | None = None
+        self._arm_failures: dict[str, int] = {}  # Track.uid -> attempts that didn't produce audio
         # The latest "Now playing" panel: the only one with working buttons (see panel.py).
         self.panel: Panel | None = None
         self.filters = NO_FILTERS  # live audio filters of this session (see set_filters)
@@ -701,6 +833,7 @@ class GuildPlayer:
         for uid in [u for u in self._lookups if u not in ids]:
             self._lookups.pop(uid).cancel()  # only stops waiting: the lookup itself carries on
         self._prefetched &= ids
+        self._arm_failures = {u: n for u, n in self._arm_failures.items() if u in ids}
         for track in window:  # one attempt per track; playback retries on failure
             if track.uid in self._prefetched:
                 continue
@@ -716,7 +849,9 @@ class GuildPlayer:
             self._drop_armed()
         if head is None or self._armed or self.cache.path(head) is None:
             return
-        if self._arming is not None and (self._arming[0] is head or not self._arming[1].done()):
+        if self._arming is not None and not self._arming[1].done():
+            return
+        if self._arm_failures.get(head.uid, 0) >= ARM_ATTEMPTS:  # its turn opens it, and reports
             return
         self._arming = (head, asyncio.create_task(self._arm_task(head), name="arm"))
 
@@ -734,8 +869,10 @@ class GuildPlayer:
             raise
         except Exception as e:  # the track's turn opens it again, and reports the problem
             log.debug("Opening %r ahead failed: %s", track.title, e)
+            self._arm_failures[track.uid] = self._arm_failures.get(track.uid, 0) + 1
             return
         if not ready:
+            self._arm_failures[track.uid] = self._arm_failures.get(track.uid, 0) + 1
             return
         if self._closed or self._head() is not track:
             await asyncio.to_thread(source.cleanup)
@@ -751,7 +888,7 @@ class GuildPlayer:
         if armed is not None:
             threading.Thread(target=armed[1].cleanup, daemon=True).start()
 
-    async def _take_armed(self, track: Track) -> BufferedOpusAudio | None:
+    async def _take_armed(self, track: Track) -> PacketAudio | None:
         """The pre-opened source of ``track``, waiting for it if it is being opened right now."""
         arming = self._arming
         if arming is not None and arming[0] is track and not arming[1].done():
@@ -951,7 +1088,7 @@ class GuildPlayer:
 
     async def _open(
         self, track: Track, vc: discord.VoiceClient, start: float = 0.0
-    ) -> BufferedOpusAudio | None:
+    ) -> PacketAudio | None:
         """A pre-buffered source for ``track`` from second ``start``; None if no audio arrived.
 
         Uses the cached file when there is one (near-instant), else streams it. Logs where the
@@ -968,7 +1105,7 @@ class GuildPlayer:
 
     async def _open_now(
         self, track: Track, vc: discord.VoiceClient, start: float
-    ) -> BufferedOpusAudio | None:
+    ) -> PacketAudio | None:
         timings = StartTimings()
         label = "seek" if start else "start"
         source = await self._take_armed(track) if not start else None
@@ -1001,7 +1138,7 @@ class GuildPlayer:
             if warm is not None:
                 warm.discard()  # a no-op once a source took the process over
         if source is not None:
-            via = "direct" if isinstance(source, HttpAudio | UrlAudio) else "yt-dlp"
+            via = "direct" if isinstance(source, HttpAudio | UrlAudio | WebmAudio) else "yt-dlp"
             log.info(timings.line(track.title, label, via))
         return source
 
@@ -1011,7 +1148,9 @@ class GuildPlayer:
         """The FFmpeg a streamed YouTube track will most likely need (Opus, from stdin): the one
         /play started already, else a new one."""
         warm, track.warm = track.warm, None
-        if start:
+        # WebM/Opus without filters is read in this process: no FFmpeg to warm up for it
+        native = not self.filters.active and (not track.fresh or native_ok(track, self.filters))
+        if start or native:
             if warm is not None:
                 warm.discard()
             return None
@@ -1033,7 +1172,7 @@ class GuildPlayer:
         start: float,
         timings: StartTimings | None = None,
         warm: WarmFFmpeg | None = None,
-    ) -> BufferedOpusAudio | None:
+    ) -> PacketAudio | None:
         """Stream ``track``: straight from its URL when its format allows, else (or if that fails
         for any reason) through a yt-dlp process."""
         bitrate = self._bitrate(vc)
@@ -1044,21 +1183,25 @@ class GuildPlayer:
             problem: object = "no audio"
             refused = False
             try:
-                source = await asyncio.to_thread(
-                    direct_source,
-                    track,
-                    bitrate=bitrate,
-                    start=start,
-                    filters=self.filters,
-                    warm=warm if attempt == 1 else None,
-                )
-                if timings is not None:
-                    timings.mark("stream")
-                    timings.wait = max(timings.wait, getattr(source, "wait", 0.0))
-                if await self._buffered(source):
+                for native in (True, False):  # a source that isn't playable natively: FFmpeg
+                    source = await asyncio.to_thread(
+                        direct_source,
+                        track,
+                        bitrate=bitrate,
+                        start=start,
+                        filters=self.filters,
+                        warm=warm if attempt == 1 else None,
+                        native=native,
+                    )
                     if timings is not None:
-                        timings.mark("first audio")
-                    return source
+                        timings.mark("stream")
+                        timings.wait = max(timings.wait, getattr(source, "wait", 0.0))
+                    if await self._buffered(source):
+                        if timings is not None:
+                            timings.mark("first audio")
+                        return source
+                    if not getattr(source, "unsupported", False):
+                        break
                 error = getattr(getattr(source, "http", None), "error", None)
                 problem = error or problem
                 refused = getattr(error, "status", None) in (401, 403, 404, 410)
@@ -1109,22 +1252,23 @@ class GuildPlayer:
 
     async def _file_source(
         self, track: Track, vc: discord.VoiceClient, start: float
-    ) -> FileAudio | None:
+    ) -> PacketAudio | None:
         """A source reading the cached file of ``track`` (FFmpeg starts off the loop)."""
         path = self.cache.path(track)
         if path is None:
             return None
         return await asyncio.to_thread(
-            FileAudio,
+            open_file_source,
             path,
             copy=track.acodec == "opus",
             bitrate=self._bitrate(vc),
             start=start,
             filters=self.filters,
+            native=native_ok(track, self.filters),
         )
 
     @staticmethod
-    async def _buffered(source: BufferedOpusAudio) -> bool:
+    async def _buffered(source: PacketAudio) -> bool:
         """Fill the buffer first so the first packets aren't late (PREBUFFER_PACKETS)."""
         try:
             ready = await asyncio.to_thread(source.prebuffer)
@@ -1135,9 +1279,7 @@ class GuildPlayer:
             await asyncio.to_thread(source.cleanup)
         return ready
 
-    async def _open_loading(
-        self, track: Track, vc: discord.VoiceClient
-    ) -> BufferedOpusAudio | None:
+    async def _open_loading(self, track: Track, vc: discord.VoiceClient) -> PacketAudio | None:
         """:meth:`_open`, with the "Loading…" message being posted at the same time."""
         loading = None
         if self.cache.path(track) is None:  # a cached track starts without "Loading…"

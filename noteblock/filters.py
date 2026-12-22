@@ -126,9 +126,14 @@ class FilterSet:
 
 
 NO_FILTERS = FilterSet()
+OGG_PAGES = "-page_duration 20000"  # microseconds of audio per Ogg page
 
 
 def audio_options(filters: FilterSet) -> str:
-    """FFmpeg output options for a source: no video, plus ``-af`` when a filter is active."""
+    """FFmpeg output options for a source: no video, plus ``-af`` when a filter is active.
+
+    ``-page_duration`` makes the Ogg muxer write a page every packet instead of every second:
+    otherwise the first audio only reaches the voice client a second after FFmpeg has it.
+    """
     chain = filters.chain()
-    return f"-vn -af {chain}" if chain else "-vn"
+    return f"-vn -af {chain} {OGG_PAGES}" if chain else f"-vn {OGG_PAGES}"

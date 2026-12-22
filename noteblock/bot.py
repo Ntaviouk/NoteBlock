@@ -7,6 +7,7 @@ import logging
 import os
 import random
 import ssl
+import sys
 from pathlib import Path
 
 import aiohttp
@@ -272,6 +273,8 @@ class Music(commands.Cog):
         if not sources.plays_from_youtube(query):
             return None
         filters = player.filters if player is not None else NO_FILTERS
+        if not filters.active:
+            return None  # WebM/Opus is read in this process (see player.WebmAudio)
         try:
             return WarmFFmpeg(copy=True, bitrate=channel_bitrate(channel), filters=filters)
         except Exception as e:  # an optimisation, never a reason to fail /play
@@ -668,6 +671,9 @@ def main() -> None:
     sources.load_cookies()  # logs whether YouTube cookies were found
     sources.check_pot_provider()  # logs whether the PO token provider answers
     cap_reconnect_backoff()
+    # Threads that run Python code (lookups, downloads) hold the GIL for 5 ms at a time by
+    # default; the 20 ms audio clock and the panel timer wake up sooner after a shorter slice.
+    sys.setswitchinterval(0.001)
     NoteBlock().run(token, log_handler=None)
 
 

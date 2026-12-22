@@ -379,7 +379,7 @@ class OpenPriorityTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([t.title for t in want], ["t0", "now", "t1"])
 
     def test_warm_ffmpeg_only_for_streamed_youtube_tracks(self):
-        fake = types.SimpleNamespace(filters=NO_FILTERS, _bitrate=lambda vc: 96)
+        fake = types.SimpleNamespace(filters=NO_FILTERS.with_(bass=8), _bitrate=lambda vc: 96)
         vc = object()
         with mock.patch.object(player, "WarmFFmpeg", mock.Mock()) as warm:
             yt = Track(title="a", query="https://www.youtube.com/watch?v=x")
@@ -389,6 +389,17 @@ class OpenPriorityTest(unittest.IsolatedAsyncioTestCase):
             self.assertIsNone(player.GuildPlayer._warm_ffmpeg(fake, yt, vc, 12.0))  # a seek
         self.assertEqual(warm.call_count, 1)
         self.assertTrue(warm.call_args.kwargs["copy"])  # not looked up yet: assume Opus
+
+    def test_no_warm_ffmpeg_for_what_is_played_natively(self):
+        """WebM/Opus without filters never reaches FFmpeg, so starting one would be wasted."""
+        fake = types.SimpleNamespace(filters=NO_FILTERS, _bitrate=lambda vc: 96)
+        yt = Track(title="a", query="https://www.youtube.com/watch?v=x")
+        with mock.patch.object(player, "WarmFFmpeg", mock.Mock()) as warm:
+            self.assertIsNone(player.GuildPlayer._warm_ffmpeg(fake, yt, object(), 0.0))
+            yt.warm = leftover = mock.Mock()  # one started by /play before the filters went off
+            self.assertIsNone(player.GuildPlayer._warm_ffmpeg(fake, yt, object(), 0.0))
+        leftover.discard.assert_called_once()
+        warm.assert_not_called()
 
 
 class WarmupTest(unittest.IsolatedAsyncioTestCase):
@@ -541,12 +552,21 @@ class EarlyWarmTest(unittest.TestCase):
             self.assertFalse(sources.plays_from_youtube(text), text)
 
     def test_started_for_an_idle_server(self):
-        cog, interaction = self.cog()
+        bass = types.SimpleNamespace(
+            busy=False, queue=asyncio.Queue(), filters=NO_FILTERS.with_(bass=8)
+        )
+        cog, interaction = self.cog({1: bass})
         channel = types.SimpleNamespace(bitrate=64000)
         warm = cog._warm_ffmpeg(interaction, channel, "radiohead creep")
         self.assertIsNotNone(warm)
         self.assertEqual(warm.command[warm.command.index("-b:a") + 1], "64k")
         warm.discard()
+
+    def test_not_started_without_filters(self):
+        cog, interaction = self.cog()
+        channel = types.SimpleNamespace(bitrate=64000)
+        self.assertIsNone(cog._warm_ffmpeg(interaction, channel, "radiohead creep"))
+        self.assertEqual(FakePopen.made, [])
 
     def test_not_started_when_the_track_has_to_wait_or_is_not_from_youtube(self):
         channel = types.SimpleNamespace(bitrate=64000)
@@ -558,7 +578,7 @@ class EarlyWarmTest(unittest.TestCase):
         self.assertEqual(FakePopen.made, [])
 
     def test_the_player_takes_over_the_warm_process_of_a_track(self):
-        fake = types.SimpleNamespace(filters=NO_FILTERS, _bitrate=lambda vc: 96)
+        fake = types.SimpleNamespace(filters=NO_FILTERS.with_(bass=8), _bitrate=lambda vc: 96)
         track = Track(title="a", query="https://soundcloud.com/a/b")
         warm = player.WarmFFmpeg(copy=True, bitrate=96)
         track.warm = warm
@@ -666,7 +686,7 @@ class DirectSourceWarmTest(unittest.TestCase):
             mock.patch.object(player, "HttpAudio", return_value="source") as audio,
         ):
             result = player.direct_source(
-                track, bitrate=96, start=0.0, filters=NO_FILTERS, warm=warm
+                track, bitrate=96, start=0.0, filters=NO_FILTERS, warm=warm, native=False
             )
         return result, stream, audio
 

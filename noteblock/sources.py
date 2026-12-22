@@ -702,7 +702,9 @@ class Track:
     _match: ytmusic.Match | None = field(default=None, repr=False, compare=False)
     _matched: bool = field(default=False, repr=False, compare=False)
 
-    def apply_info(self, info: dict) -> None:
+    def apply_info(self, info: dict, *, safe: dict | None = None) -> None:
+        """Take over a lookup result; ``safe`` is ``info`` already made JSON-safe (it takes ~30 ms
+        on the phone, so :meth:`_refresh` does that off the event loop)."""
         self.stream_url = info.get("url")
         self.acodec = info.get("acodec")
         self.abr = info.get("abr")
@@ -719,7 +721,8 @@ class Track:
         self.duration = _int(info.get("duration")) or self.duration
         self.webpage_url = self.webpage_url or info.get("webpage_url")
         self.thumbnail = info.get("thumbnail") or self.thumbnail
-        self.info = yt_dlp.YoutubeDL.sanitize_info(info)  # JSON-safe, for ``--load-info-json``
+        # JSON-safe, for ``--load-info-json``
+        self.info = safe if safe is not None else yt_dlp.YoutubeDL.sanitize_info(info)
         self.resolved_at = time.monotonic()
         self.ttl = stream_url_ttl(self.stream_url)
 
@@ -753,7 +756,9 @@ class Track:
             forget_lookup(self._match.url)
 
     async def _refresh(self) -> None:
-        self.apply_info(await self._lookup())
+        info = await self._lookup()
+        safe = await asyncio.to_thread(yt_dlp.YoutubeDL.sanitize_info, info)
+        self.apply_info(info, safe=safe)
         if not self.stream_url:
             raise SourceError(f"“{self.title}” has no audio stream.")
 
