@@ -38,6 +38,8 @@ if TYPE_CHECKING:
 log = logging.getLogger(__name__)
 
 MAX_PLAYLIST_TRACKS = 100
+MIX_TRACKS = 25  # tracks queued from a YouTube mix (they are practically endless)
+MAX_PLAYLIST_INDEX = 900  # how far into a playlist an "index=" link is followed
 ARTIST_TOP_TRACKS = 10  # tracks queued for an artist link (Spotify artist, SoundCloud user, ...)
 STREAM_URL_TTL = 5 * 60  # seconds a resolved stream URL is trusted before re-extracting
 # googlevideo URLs say when they expire; trust them until then minus a margin, for at most this long
@@ -596,6 +598,7 @@ def _ydl_opts(
     fast: bool = True,
     plain: bool = False,
     cookies: str | None = None,
+    playlist: bool = False,
 ) -> dict:
     """Options of an extraction. ``cookies`` is a private cookie file (see _extract_with_cookies);
     otherwise the account cookies are only included in ``always`` mode."""
@@ -604,7 +607,8 @@ def _ydl_opts(
         "quiet": True,
         "no_warnings": True,
         "noprogress": True,
-        "noplaylist": True,  # watch?v=X&list=Y -> just the video; /playlist?list=Y still works
+        # watch?v=X&list=Y -> just the video (``playlist``: the list); /playlist?list=Y always works
+        "noplaylist": not playlist,
         "source_address": "0.0.0.0",
         "extractor_retries": 2,
     }
@@ -712,6 +716,7 @@ async def _extract(
     limit: int = MAX_PLAYLIST_TRACKS,
     quiet_errors: bool = False,
     plain: bool = False,
+    playlist: bool = False,
 ) -> dict:
     """``quiet_errors`` stops yt-dlp printing failures itself; they are still raised.
 
@@ -720,17 +725,26 @@ async def _extract(
     first result is known skips the search and extracts that video directly. The same extraction
     asked for twice at once (a speculative one from the /play autocomplete, then /play itself) runs
     once.
+
+    ``playlist`` extracts the list of a ``watch?v=...&list=...`` link instead of just its video.
     """
     if not plain and fast_refused() and is_youtube_query(query):
         plain = True
-    if (cached := _LOOKUPS.get((query, plain))) is not None:
+    if not playlist and (cached := _LOOKUPS.get((query, plain))) is not None:
         log.debug("Lookup cache hit for %r", query)
         return cached
-    key = (query, flat, limit, plain)
+    key = (query, flat, limit, plain, playlist)
     task = _INFLIGHT.get(key)
     if task is None or task.done():
         task = _INFLIGHT[key] = asyncio.ensure_future(
-            _extract_new(query, flat=flat, limit=limit, quiet_errors=quiet_errors, plain=plain)
+            _extract_new(
+                query,
+                flat=flat,
+                limit=limit,
+                quiet_errors=quiet_errors,
+                plain=plain,
+                playlist=playlist,
+            )
         )
         task.add_done_callback(functools.partial(_inflight_done, key))
         if _BACKGROUND.get():
@@ -755,6 +769,7 @@ async def _extract_new(
     limit: int,
     quiet_errors: bool,
     plain: bool,
+    playlist: bool,
 ) -> dict:
     if not flat and query.startswith("ytsearch1:") and (video_id := _SEARCH_MAP.get(query)):
         try:
@@ -771,7 +786,12 @@ async def _extract_new(
             _remember(query, plain, result, flat=False)
             return result
     info = await _extract_uncached(
-        query, flat=flat, limit=limit, quiet_errors=quiet_errors, plain=plain
+        query,
+        flat=flat,
+        limit=limit,
+        quiet_errors=quiet_errors,
+        plain=plain,
+        playlist=playlist,
     )
     _remember(query, plain, info, flat=flat)
     return info
@@ -872,9 +892,10 @@ async def _extract_uncached(
     limit: int,
     quiet_errors: bool,
     plain: bool,
+    playlist: bool = False,
 ) -> dict:
     def run(fast: bool) -> dict | None:
-        opts = _ydl_opts(flat=flat, limit=limit, fast=fast, plain=plain)
+        opts = _ydl_opts(flat=flat, limit=limit, fast=fast, plain=plain, playlist=playlist)
         if quiet_errors:
             opts["logger"] = _SILENT
         with _ydl(opts) as ydl:
@@ -883,7 +904,8 @@ async def _extract_uncached(
     youtube = is_youtube_query(query)
     if youtube and youtube_blocked():
         raise YouTubeBlockedError
-    video_id = youtube_video_id(query) if youtube else None
+    # (a list extraction is not its video's: no per-video sign-in or cookie handling)
+    video_id = youtube_video_id(query) if youtube and not playlist else None
     # Cookies are for a user's request for a video that asked for a sign-in; speculative lookups
     # (autocomplete, look-ahead, warm-up) never use them, only what was resolved with them.
     # A flat lookup of a single video link (what /play does first) is that video's extraction.
@@ -1168,14 +1190,23 @@ class Track:
 
 
 class TrackList(list[Track]):
-    """Result of :func:`resolve`; ``artist`` is set when the link was an artist page."""
+    """Result of :func:`resolve`; ``artist`` is set when the link was an artist page,
+    ``playlist`` when it was a video in a YouTube playlist."""
 
     def __init__(
-        self, tracks: Iterable[Track] = (), *, artist: str | None = None, latest: bool = False
+        self,
+        tracks: Iterable[Track] = (),
+        *,
+        artist: str | None = None,
+        latest: bool = False,
+        playlist: str | None = None,
+        note: str | None = None,
     ) -> None:
         super().__init__(tracks)
         self.artist = artist
         self.latest = latest  # the artist's newest tracks rather than the most popular ones
+        self.playlist = playlist  # title of the YouTube playlist the tracks come from
+        self.note = note  # something the user should be told besides what was added
 
 
 # --------------------------------------------------------------------------- stored audio
@@ -1278,8 +1309,8 @@ def stored_track(key: str, *, query: str | None = None, alias: str | None = None
 
 async def prefetch(query: str, spotify: SpotifyResolver, session: aiohttp.ClientSession) -> bool:
     """Do ahead what /play ``query`` would do first, so that /play finds it in the caches: the
-    extraction of a single YouTube video, or the lookup of a Spotify track. Best effort; True when
-    something was (or already is) ready."""
+    extraction of a single YouTube video (of a playlist link only the linked video), or the lookup
+    of a Spotify track. Best effort; True when something was (or already is) ready."""
     query = expand_token(query.strip().strip("<>"))
     if not re.match(r"https?://", query, re.IGNORECASE):
         return False
@@ -1291,7 +1322,11 @@ async def prefetch(query: str, spotify: SpotifyResolver, session: aiohttp.Client
                     return True
                 if youtube_blocked():
                     return False
-                await _extract(query, flat=True)  # what /play does with this link
+                # what /play does with this link
+                if youtube_list_link(query):
+                    await _extract(_watch_url(video), flat=False)
+                else:
+                    await _extract(query, flat=True)
                 return True
             if host in SPOTIFY_HOSTS and not youtube_blocked():
                 tracks = await spotify.resolve(query, session)
@@ -1345,13 +1380,17 @@ async def _soundcloud_fallback(terms: str, duration: int | None, title: str) -> 
     raise SourceError(f"Couldn't find “{title}” on SoundCloud (YouTube is unavailable).")
 
 
+# YouTube's placeholders for playlist entries that can't be played
+UNAVAILABLE_TITLES = frozenset({"[Private video]", "[Deleted video]"})
+
+
 def _flat_tracks(entries: Iterable[dict | None]) -> list[Track]:
     tracks = []
     for e in entries:
         if not e:
             continue
         link = e.get("webpage_url") or e.get("url")
-        if not link:
+        if not link or e.get("title") in UNAVAILABLE_TITLES:
             continue
         tracks.append(
             Track(
@@ -1369,7 +1408,9 @@ def _flat_tracks(entries: Iterable[dict | None]) -> list[Track]:
 async def _resolve_ytdlp(url: str) -> list[Track]:
     info = await _extract(url, flat=True)
     if "entries" in info:
-        tracks = _flat_tracks(info["entries"])
+        entries = list(info["entries"])
+        tracks = _flat_tracks(entries)
+        _log_skipped(len(entries) - len(tracks), info.get("title") or url)
         if not tracks:
             raise SourceError("The playlist is empty or unavailable.")
         return tracks
@@ -1377,6 +1418,114 @@ async def _resolve_ytdlp(url: str) -> list[Track]:
     track = Track(title=info.get("title") or url, query=info.get("webpage_url") or url)
     track.apply_info(info)
     return [track]
+
+
+def _log_skipped(count: int, title: str) -> None:
+    if count:
+        log.info("Skipped %d unavailable entries of playlist %r", count, title)
+
+
+# --------------------------------------------------------------------------- playlist links
+#
+# watch?v=X&list=Y (also youtu.be/X?list=Y and music.youtube.com) queues the list from X on.
+
+PRIVATE_LISTS = frozenset({"WL", "LL", "LM"})  # Watch later, liked videos / songs
+PRIVATE_LIST_NOTE = "That list is private, so only the video was added."
+FAILED_LIST_NOTE = "Couldn't load the playlist, so only the video was added."
+LIST_ID_RE = re.compile(r"^[\w-]+$")
+
+
+def youtube_list_link(url: str) -> tuple[str, str, int | None] | None:
+    """(video id, list id, "index=" parameter) of a YouTube video link that names a list."""
+    video = youtube_video_id(url)
+    if video is None:
+        return None
+    params = parse_qs(urlparse(url).query)
+    list_id = (params.get("list") or [""])[0]
+    if not list_id and params.get("start_radio") == ["1"]:
+        list_id = f"RD{video}"  # the video's own mix
+    if not LIST_ID_RE.match(list_id):
+        return None
+    return video, list_id, _int((params.get("index") or [None])[0])
+
+
+def _is_mix(list_id: str) -> bool:
+    """An auto-generated, practically endless mix ("RDCLAK..." are ordinary curated playlists)."""
+    return list_id.startswith("RD") and not list_id.startswith("RDCLAK")
+
+
+def _watch_url(video: str) -> str:
+    return f"https://www.youtube.com/watch?v={video}"
+
+
+async def _video_track(video: str) -> Track:
+    """The linked video, fully resolved (or from the persistent store)."""
+    url = _watch_url(video)
+    if track := stored_track(audiostore.youtube_key(video), query=url):
+        return track
+    info = await _extract(url, flat=False)
+    track = Track(title=info.get("title") or url, query=info.get("webpage_url") or url)
+    track.apply_info(info)
+    return track
+
+
+async def _list_tracks(video: str, list_id: str, index: int | None) -> tuple[list[Track], str]:
+    """(tracks, title) of the list, starting at ``video``.
+
+    A playlist that doesn't contain it starts at ``index`` (1-based), else at its beginning. A mix
+    always starts with the video and has at most ``MIX_TRACKS`` tracks.
+    """
+    mix = _is_mix(list_id)
+    skip = min(max((index or 1) - 1, 0), MAX_PLAYLIST_INDEX)
+    if mix:  # only the watch page serves a mix; it may list some tracks before the video
+        url, limit = f"{_watch_url(video)}&list={list_id}", 2 * MIX_TRACKS
+    else:
+        url = f"https://www.youtube.com/playlist?list={list_id}"
+        limit = MAX_PLAYLIST_TRACKS + skip
+    info = await _extract(url, flat=True, limit=limit, playlist=mix)
+    entries = list(info.get("entries") or [])
+    start = next((i for i, e in enumerate(entries) if e and e.get("id") == video), None)
+    found = start is not None
+    if not found:
+        start = skip if not mix and skip < len(entries) else 0
+    wanted = MIX_TRACKS if mix else MAX_PLAYLIST_TRACKS
+    rest = entries[start:]
+    title = info.get("title") or "the playlist"
+    playable = _flat_tracks(rest)
+    _log_skipped(len(rest) - len(playable), title)
+    if mix and not found and playable:
+        playable.insert(0, Track(title=_watch_url(video), query=_watch_url(video)))
+    return playable[:wanted], title
+
+
+async def _resolve_youtube_list(video: str, list_id: str, index: int | None) -> TrackList:
+    """The list from the linked video on; that video is looked up at the same time as the list, so
+    it can start at once. Just the video if the list is private or can't be read."""
+    if list_id in PRIVATE_LISTS:
+        return TrackList([await _video_track(video)], note=PRIVATE_LIST_NOTE)
+
+    async def listed() -> tuple[list[Track], str]:
+        try:
+            return await _list_tracks(video, list_id, index)
+        except SourceError as e:
+            log.info("Playlist %s couldn't be loaded: %s", list_id, e)
+            return [], ""
+
+    async def linked() -> Track | SourceError:
+        try:
+            return await _video_track(video)
+        except SourceError as e:
+            return e
+
+    (tracks, title), head = await asyncio.gather(listed(), linked())
+    if not tracks:
+        if isinstance(head, SourceError):
+            raise head
+        return TrackList([head], note=FAILED_LIST_NOTE)
+    # (if the video's lookup failed, the player tries its entry again, and reports it)
+    if isinstance(head, Track) and youtube_video_id(tracks[0].query) == video:
+        tracks[0] = head
+    return TrackList(tracks, playlist=title)
 
 
 async def _search_youtube(text: str) -> list[Track]:
@@ -1980,6 +2129,8 @@ async def resolve(
         return await _resolve_soundcloud_artist(user)
     if channel := _youtube_channel_videos(query):
         return await _resolve_youtube_channel(channel)
+    if host in YOUTUBE_HOSTS and (link := youtube_list_link(query)):
+        return await _resolve_youtube_list(*link)
     if host in YOUTUBE_HOSTS and (video := youtube_video_id(query)):
         if track := stored_track(
             audiostore.youtube_key(video), query=f"https://www.youtube.com/watch?v={video}"

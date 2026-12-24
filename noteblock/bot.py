@@ -246,6 +246,10 @@ class Music(commands.Cog):
             artist = discord.utils.escape_markdown(tracks.artist)
             which = "latest" if tracks.latest else "top"
             msg = f"Added {which} **{len(tracks)}** tracks by **{artist}** to the queue."
+        elif tracks.playlist:
+            title = discord.utils.escape_markdown(discord.utils.escape_mentions(tracks.playlist))
+            noun = "track" if len(tracks) == 1 else "tracks"
+            msg = f"Added **{len(tracks)}** {noun} from **{title}** to the queue."
         elif len(tracks) > 1:
             msg = f"Added **{len(tracks)}** tracks to the queue."
         elif was_idle and quiet:
@@ -269,6 +273,8 @@ class Music(commands.Cog):
             player.add(t)
         if msg:
             await interaction.followup.send(msg, suppress_embeds=True)
+        if tracks.note:
+            await interaction.followup.send(tracks.note, ephemeral=quiet)
 
     @play.autocomplete("query")
     async def play_autocomplete(

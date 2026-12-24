@@ -260,7 +260,7 @@ class StoredPlayTest(StoreTestCase, unittest.IsolatedAsyncioTestCase):
     async def test_a_stored_video_link_is_played_from_the_store(self):
         self.add("youtube-abcdefghijk", meta=self.meta)
         for link in (
-            "https://www.youtube.com/watch?v=abcdefghijk&list=PLx",
+            "https://www.youtube.com/watch?v=abcdefghijk",
             "https://youtu.be/abcdefghijk?t=3",
             "ytm:abcdefghijk",
         ):
@@ -270,6 +270,24 @@ class StoredPlayTest(StoreTestCase, unittest.IsolatedAsyncioTestCase):
             self.assertTrue(track.stored)
             self.assertEqual(track.acodec, "opus")
             self.assertEqual(track.duration, 200)
+
+    async def test_a_stored_video_in_a_playlist_link_keeps_its_file(self):
+        self.add("youtube-abcdefghijk", meta=self.meta)
+        link = "https://www.youtube.com/watch?v=abcdefghijk&list=PLx"
+        entries = [
+            {"id": v, "url": f"https://www.youtube.com/watch?v={v}", "title": v}
+            for v in ("abcdefghijk", "lmnopqrstuv")
+        ]
+        listed = mock.AsyncMock(return_value={"title": "L", "entries": entries})
+        with mock.patch.object(sources, "_extract", listed):
+            tracks = await sources.resolve(link, mock.Mock(), None)
+        self.assertEqual([t.stored for t in tracks], [True, False])
+        listed.assert_awaited_once()  # the list only, not the stored video
+        blocked = mock.AsyncMock(side_effect=sources.YouTubeBlockedError)
+        with mock.patch.object(sources, "_extract", blocked):
+            (track,) = tracks = await sources.resolve(link, mock.Mock(), None)
+        self.assertTrue(track.stored)
+        self.assertEqual(tracks.note, sources.FAILED_LIST_NOTE)
 
     def test_stored_links_are_known_without_the_network(self):
         self.add("youtube-abcdefghijk", meta=self.meta)
