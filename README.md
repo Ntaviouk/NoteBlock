@@ -50,7 +50,7 @@
 - Plays internet radio stations from the free [Radio Browser](https://www.radio-browser.info) directory with `/radio` (see [Radio](#radio)).
 - Per-server queue with a playback loop; the queue and player state are kept in memory.
 - Slash-command interface (`/play`, `/pause`, `/resume`, `/previous`, `/skip`, `/queue`, `/clear`, `/stop`) and a retro cassette-deck "Now playing" panel with buttons (see [The Now playing panel](#the-now-playing-panel)). No privileged gateway intents are required.
-- Adds up to 100 tracks from a single album or playlist link.
+- Adds up to 100 tracks from a single album or playlist link (25 from a YouTube mix).
 - Artist links queue that artist's top 10 tracks: a Spotify artist, a SoundCloud user (their 10 popular tracks) or a YouTube channel (its 10 most popular videos).
 - Disconnects automatically after 5 minutes with an empty queue, or when no humans are left in the voice channel.
 - Sets its own avatar from `assets/logo.png` on startup if the bot account has none.
@@ -203,6 +203,16 @@ How it fits with the music queue:
 - `/skip` and `/previous` go to the next and the previous station, `/pause` and `/resume` pause the stream, and `/filter` works as with music.
 - If a station stops or does not answer within about 10 seconds, the bot says so and moves on to another station. After 3 failures in a row it stops the radio. The dropdown lists are not saved: after a bot restart the old radio panel loses its buttons and answers "Radio is off.".
 
+### Playlist links
+
+A YouTube video link that names a list (`watch?v=...&list=...`, `youtu.be/...?list=...`, also on `music.youtube.com`) queues more than the video:
+
+- Playlists (`PL...`, albums `OL...`, uploads `UU...`, favourites `FL...`, ...): the list from the linked video to its end, at most 100 tracks. Videos before it are not queued. If the video isn't in the list, the `index=` parameter of the link says where to start, else the list starts at its beginning. A video beyond the first 100 entries is only found if the link has `index=` (followed up to 900).
+- Mixes and radios (`RD...`, or `start_radio=1`): the video and what follows it, 25 tracks at most.
+- Private lists (Watch later `WL`, liked `LL`/`LM`) and lists that can't be read: only the video, with a short note.
+
+The linked video is looked up together with the list, so it starts without waiting for anything else. The reply is "Added N tracks from <playlist title> to the queue." Private and deleted entries are skipped (the log says how many). While you type such a link, only the linked video is looked up ahead.
+
 ### Suggestions while typing
 
 The `query` box of `/play` has an autocomplete. Once three characters are typed (and a moment passes without another keystroke) it lists up to 8 songs from YouTube Music's "songs" search as `Artist - Title (m:ss)`, followed by `Search: <your text>` to search the text as it is (the way `/play` always worked, including the Spotify match). A pasted link is offered back unchanged. Choosing a song sends a `ytm:<video id>` value that `/play` understands, so no second search happens.
@@ -213,7 +223,7 @@ While you choose, the bot already looks up the top song (or the pasted YouTube /
 
 | Input | How it is handled |
 |---|---|
-| YouTube (videos, `music.youtube.com`, playlists) and SoundCloud links | Resolved and streamed through yt-dlp. A `watch?v=...&list=...` link adds only that video; a `/playlist?list=...` link adds the playlist. |
+| YouTube (videos, `music.youtube.com`, playlists) and SoundCloud links | Resolved and streamed through yt-dlp. A `/playlist?list=...` link adds the playlist; a video link with a `list` parameter adds the list from that video on, see [Playlist links](#playlist-links). |
 | Plain-text query | Searched on Spotify first when `SPOTIFY_CLIENT_ID` and `SPOTIFY_CLIENT_SECRET` are set; the first match is then played via YouTube like a Spotify link. If Spotify is not configured, finds nothing or fails, the first YouTube search result is used. |
 | Spotify tracks, albums and playlists | Spotify does not allow audio streaming, so the bot reads the artist and title from Spotify and searches YouTube for "artist + title". The match is not always exact. |
 | Spotify artist (`open.spotify.com/artist/...`) | Queues the artist's top 10 tracks, played via YouTube like other Spotify links. |
