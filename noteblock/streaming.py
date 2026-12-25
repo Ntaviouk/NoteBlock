@@ -21,6 +21,7 @@ import socket
 import ssl
 import threading
 import time
+from collections.abc import Callable
 from urllib.parse import urljoin, urlsplit
 
 import certifi
@@ -34,6 +35,10 @@ SOCKET_TIMEOUT = 15.0
 MAX_FAILURES = 3  # consecutive failed requests before a stream gives up
 REFUSED_DELAYS = (0.2, 0.5)  # pauses before the retries of an HTTP 401/403; then it is believed
 REFUSED_BUDGET = 1.5  # seconds after the first refusal in which those retries must be over
+# A refusal before "available_at" usually ends long before it (phone host: the default client's
+# URLs are served 0.2-0.8 s after the lookup, the site names 3-4 s), so ask again in these steps
+# (the last one repeats) until that time.
+EARLY_POLLS = (0.2, 0.25, 0.25, 0.3, 0.5, 0.5, 1.0)
 OPEN_TIMEOUT = 15.0  # seconds open() waits for the first response
 MAX_REDIRECTS = 3
 MAX_START_WAIT = 120.0  # never wait longer than this for "available_at"
@@ -119,6 +124,7 @@ class HttpStream:
         size: int | None = None,
         hedge: bool = False,
         eager: bool = False,
+        on_refused: Callable[[], None] | None = None,
     ) -> None:
         self.url = url
         # Playback only: when the first request gets no answer for HEDGE_AFTER seconds, a second
@@ -126,11 +132,13 @@ class HttpStream:
         # (phone host, YouTube); now and then one takes 0.5 s or more, which is what the listener
         # of a track that is about to start would wait for.
         self.hedge = hedge
-        # ``eager``: ask at once instead of waiting for ``not_before``, and wait for it only if the
-        # first answer is a refusal. YouTube's "available_at" (yt-dlp sleeps for it) is up to
-        # ~4 s ahead, but on the phone host the data was served and identical at once every time
-        # (checked byte for byte), so the wait is only worth it when the server really refuses.
+        # ``eager``: ask at once instead of waiting for ``not_before``, and while the answer is a
+        # refusal ask again until that time (EARLY_POLLS). YouTube's "available_at" (yt-dlp
+        # sleeps for it) is up to ~4 s ahead, but on the phone host the data was served and
+        # identical at once or well before it (checked byte for byte).
         self.eager = eager
+        self.on_refused = on_refused  # called once, on the network thread, at the first 401/403
+        self.waited = 0.0  # seconds spent waiting because the server refused before not_before
         self.headers = dict(headers or {})
         self.not_before = not_before
         self.chunk_size = chunk_size
@@ -238,6 +246,7 @@ class HttpStream:
         refusals = 0
         refused_since = 0.0
         redirects = 0
+        early = 0
         while not self._cancel.is_set():
             if self.total is not None and self._pos >= self.total:
                 return
@@ -257,13 +266,19 @@ class HttpStream:
                 # googlevideo now and then answers 403 to a request that works a moment later
                 if e.status not in (401, 403) or self._cancel.is_set():
                     raise
-                if self.eager and self.not_before > time.time():
-                    # refused before the time the site named: wait for it, then ask again
+                if (callback := self.on_refused) is not None:
+                    self.on_refused = None
+                    with contextlib.suppress(Exception):  # only a head start for the caller
+                        callback()
+                remaining = min(self.not_before - time.time(), MAX_START_WAIT)
+                if self.eager and remaining > 0:
+                    # refused before the time the site named: ask again, it may serve earlier
                     self._drop_connection()
-                    pause = min(self.not_before - time.time(), MAX_START_WAIT)
-                    self.not_before = 0.0
+                    pause = min(EARLY_POLLS[min(early, len(EARLY_POLLS) - 1)], remaining)
+                    early += 1
                     if self._cancel.wait(pause):
                         return
+                    self.waited += pause
                     continue
                 now = time.monotonic()
                 refused_since = refused_since or now
@@ -290,6 +305,8 @@ class HttpStream:
             if done:
                 break
         else:
+            return
+        if self._cancel.is_set():  # closed by the consumer: not a failure
             return
         if self.total is not None and self._pos < self.total:
             raise StreamError(f"stream ended at byte {self._pos} of {self.total}")

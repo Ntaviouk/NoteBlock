@@ -102,7 +102,17 @@ async def simulate(seed: int, p429: float) -> SimMessage:
         panel.active = False
 
     with (
-        mock.patch.object(panel_mod, "asyncio", SimpleNamespace(sleep=sleep, Lock=asyncio.Lock)),
+        mock.patch.object(
+            panel_mod,
+            "asyncio",
+            SimpleNamespace(
+                sleep=sleep,
+                Lock=asyncio.Lock,
+                ensure_future=asyncio.ensure_future,
+                wait=asyncio.wait,
+                CancelledError=asyncio.CancelledError,
+            ),
+        ),
         mock.patch.object(
             panel_mod, "time", SimpleNamespace(monotonic=clock.monotonic, time=time.time)
         ),  # only the panel sees the virtual time, not the event loop

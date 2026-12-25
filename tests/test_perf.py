@@ -409,8 +409,8 @@ class WarmupTest(unittest.IsolatedAsyncioTestCase):
         calls = []
 
         async def fake_extract(query, **kwargs):
-            calls.append(("extract", kwargs.get("plain", False)))
-            if kwargs.get("plain"):
+            calls.append(("extract", kwargs.get("default_clients", False)))
+            if kwargs.get("default_clients"):
                 raise sources.SourceError("blocked")
             return {}
 

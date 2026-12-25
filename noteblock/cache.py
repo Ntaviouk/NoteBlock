@@ -29,7 +29,7 @@ from collections.abc import Awaitable, Callable, Iterable
 from typing import TYPE_CHECKING
 
 from . import audiostore
-from .sources import ytdlp_cli_args
+from .sources import fast_refused, is_fast_url, note_fast_refused, ytdlp_cli_args
 from .streaming import (
     HttpStream,
     StreamError,
@@ -257,6 +257,8 @@ def _download_blocking(
                 return None
             found = _download_direct(track, work, cancelled)
             if found == _REFUSED:
+                if is_fast_url((track.info or {}).get("url")):
+                    note_fast_refused()
                 return None
             if found is None and not cancelled.is_set():
                 found = _download_ytdlp(track, work, cancelled)
@@ -400,7 +402,11 @@ class TrackCache:
             # A refused stream URL: one more try with a fresh lookup, by yt-dlp's default clients.
             log.info("Caching %r failed; looking it up again", track.title)
             try:
-                if track.plain:
+                if fast_refused() and is_fast_url((track.info or {}).get("url")):
+                    await track.use_default_clients()
+                    if self._on_change is not None:
+                        self._on_change()  # the next tracks are looked up again too
+                elif track.plain:
                     track.invalidate()
                     await track.resolve()
                 else:

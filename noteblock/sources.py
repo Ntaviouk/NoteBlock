@@ -441,6 +441,20 @@ def note_fast_refused() -> None:
     _fast_refused_until = time.monotonic() + FAST_REFUSED_SECONDS
 
 
+def url_client(url: str | None) -> str | None:
+    """The player client a googlevideo URL was made for (its ``c=`` parameter), else None."""
+    if not url:
+        return None
+    values = parse_qs(urlparse(url).query).get("c")
+    return values[0] if values else None
+
+
+def is_fast_url(url: str | None) -> bool:
+    """Whether ``url`` is a stream URL of the fast client."""
+    client = url_client(url)
+    return client is not None and client.casefold() in FAST_PLAYER_CLIENTS
+
+
 def uses_fast_clients() -> bool:
     """Whether lookups use ``FAST_PLAYER_CLIENTS`` (and fall back to yt-dlp's defaults)."""
     return not (pot_provider_url() or _configured_clients() or _normal_cookie_file())
@@ -652,14 +666,20 @@ class _SilentLogger:
 _SILENT = _SilentLogger()  # one shared object: equal option sets then share pooled instances
 
 
-_LOOKUPS: TTLCache[dict] = TTLCache(LOOKUP_CACHE_SIZE)  # (query, plain) -> info of a video
+_LOOKUPS: TTLCache[dict] = TTLCache(LOOKUP_CACHE_SIZE)  # (query, variant) -> info of a video
 _SEARCH_MAP: TTLCache[str] = TTLCache(1024)  # "ytsearch1:..." query -> YouTube video id
+_DEFAULT = "default"  # variant: yt-dlp's default clients, the usual format selection
+
+
+def _variant(plain: bool, default_clients: bool) -> bool | str:
+    """How a lookup was done, as part of its cache key."""
+    return plain or (_DEFAULT if default_clients else False)
 
 
 def forget_lookup(query: str) -> None:
     """Drop the remembered lookups of ``query`` (its stream URL turned out not to work)."""
-    for plain in (False, True):
-        _LOOKUPS.pop((query, plain))
+    for variant in (False, True, _DEFAULT):
+        _LOOKUPS.pop((query, variant))
 
 
 def _lookup_ttl(info: dict) -> float:
@@ -675,7 +695,7 @@ def _lookup_ttl(info: dict) -> float:
     return min(ttl, LOOKUP_CACHE_TTL)
 
 
-def _remember(query: str, plain: bool, info: dict, *, flat: bool) -> None:
+def _remember(query: str, variant: bool | str, info: dict, *, flat: bool) -> None:
     """Remember a single video's info (or a search's first result) under ``query``."""
     video = info
     if "entries" in info:
@@ -688,7 +708,7 @@ def _remember(query: str, plain: bool, info: dict, *, flat: bool) -> None:
     ttl = _lookup_ttl(video)
     if ttl <= 0:
         return
-    _LOOKUPS.put((query, plain), info, ttl)
+    _LOOKUPS.put((query, variant), info, ttl)
     if (
         query.startswith("ytsearch1:")
         and video is not info
@@ -717,10 +737,13 @@ async def _extract(
     quiet_errors: bool = False,
     plain: bool = False,
     playlist: bool = False,
+    default_clients: bool = False,
 ) -> dict:
     """``quiet_errors`` stops yt-dlp printing failures itself; they are still raised.
 
-    ``plain`` skips the fast player clients and selects ``PLAIN_AUDIO_FORMAT``. Results for single
+    ``plain`` skips the fast player clients and selects ``PLAIN_AUDIO_FORMAT``; ``default_clients``
+    only skips the fast clients (also done by itself while their URLs are refused). Results for
+    single
     videos and searches are served from a short-lived cache (see ``_remember``); a search whose
     first result is known skips the search and extracts that video directly. The same extraction
     asked for twice at once (a speculative one from the /play autocomplete, then /play itself) runs
@@ -729,11 +752,12 @@ async def _extract(
     ``playlist`` extracts the list of a ``watch?v=...&list=...`` link instead of just its video.
     """
     if not plain and fast_refused() and is_youtube_query(query):
-        plain = True
-    if not playlist and (cached := _LOOKUPS.get((query, plain))) is not None:
+        default_clients = True
+    variant = _variant(plain, default_clients)
+    if not playlist and (cached := _LOOKUPS.get((query, variant))) is not None:
         log.debug("Lookup cache hit for %r", query)
         return cached
-    key = (query, flat, limit, plain, playlist)
+    key = (query, flat, limit, variant, playlist)
     task = _INFLIGHT.get(key)
     if task is None or task.done():
         task = _INFLIGHT[key] = asyncio.ensure_future(
@@ -744,6 +768,7 @@ async def _extract(
                 quiet_errors=quiet_errors,
                 plain=plain,
                 playlist=playlist,
+                default_clients=default_clients,
             )
         )
         task.add_done_callback(functools.partial(_inflight_done, key))
@@ -756,7 +781,9 @@ async def _extract(
         # never tried the cookies, so the user's request gets that one try now.
         if _BACKGROUND.get() or task not in _BACKGROUND_TASKS:
             raise
-        info = await _cookie_retry_joined(query, flat=flat, plain=plain, quiet_errors=quiet_errors)
+        info = await _cookie_retry_joined(
+            query, flat=flat, plain=plain, quiet_errors=quiet_errors, variant=variant
+        )
         if info is None:
             raise
         return info
@@ -770,11 +797,16 @@ async def _extract_new(
     quiet_errors: bool,
     plain: bool,
     playlist: bool,
+    default_clients: bool,
 ) -> dict:
+    variant = _variant(plain, default_clients)
     if not flat and query.startswith("ytsearch1:") and (video_id := _SEARCH_MAP.get(query)):
         try:
             info = await _extract(
-                f"https://www.youtube.com/watch?v={video_id}", flat=False, plain=plain
+                f"https://www.youtube.com/watch?v={video_id}",
+                flat=False,
+                plain=plain,
+                default_clients=default_clients,
             )
         except (YouTubeBlockedError, YouTubeSignInError):
             raise
@@ -783,7 +815,7 @@ async def _extract_new(
             _SEARCH_MAP.pop(query)
         else:
             result = {"entries": [info]}
-            _remember(query, plain, result, flat=False)
+            _remember(query, variant, result, flat=False)
             return result
     info = await _extract_uncached(
         query,
@@ -792,8 +824,9 @@ async def _extract_new(
         quiet_errors=quiet_errors,
         plain=plain,
         playlist=playlist,
+        default_clients=default_clients,
     )
-    _remember(query, plain, info, flat=flat)
+    _remember(query, variant, info, flat=flat)
     return info
 
 
@@ -860,7 +893,7 @@ def _as_result(query: str, info: dict) -> dict:
 
 
 async def _cookie_retry_joined(
-    query: str, *, flat: bool, plain: bool, quiet_errors: bool
+    query: str, *, flat: bool, plain: bool, quiet_errors: bool, variant: bool | str = False
 ) -> dict | None:
     """The cookie retry for a user's request that joined a speculative extraction which got a
     sign-in check (the extraction itself never uses cookies). None if there is nothing to retry
@@ -874,7 +907,7 @@ async def _cookie_retry_joined(
     result = await _cookie_extract(video_id, plain=plain, quiet_errors=quiet_errors)
     if result:
         info = _as_result(query, result)
-        _remember(query, plain, info, flat=flat)
+        _remember(query, variant, info, flat=flat)
         return info
     _SIGNIN_BY_BACKGROUND.pop(video_id)
     if result is False:  # over the hourly limit: this video only, never the breaker
@@ -893,6 +926,7 @@ async def _extract_uncached(
     quiet_errors: bool,
     plain: bool,
     playlist: bool = False,
+    default_clients: bool = False,
 ) -> dict:
     def run(fast: bool) -> dict | None:
         opts = _ydl_opts(flat=flat, limit=limit, fast=fast, plain=plain, playlist=playlist)
@@ -932,11 +966,11 @@ async def _extract_uncached(
     retried = False
     try:
         try:
-            info = await asyncio.to_thread(run, not plain)
+            info = await asyncio.to_thread(run, not (plain or default_clients))
         except yt_dlp.utils.DownloadError as e:
             # The fast client can't play everything (age limits, some regions, a per-video
             # sign-in check): try yt-dlp's own choice before giving up.
-            if plain or not (youtube and uses_fast_clients()):
+            if plain or default_clients or not (youtube and uses_fast_clients()):
                 raise
             log.info(
                 "Fast player client failed for %r (%s); retrying with the defaults",
@@ -1056,6 +1090,7 @@ class Track:
     acodec: str | None = None  # audio codec of the resolved format, e.g. "opus"
     abr: float | None = None  # its average bitrate in kbps, if known
     plain: bool = False  # resolved/downloaded with the retry selection (PLAIN_AUDIO_FORMAT)
+    default_clients: bool = False  # the fast client's URL of this track was refused
     resolved_at: float = 0.0
     ttl: float = STREAM_URL_TTL  # seconds after resolved_at that stream_url is still trusted
     # Names this track's cached audio file (see cache.py).
@@ -1134,6 +1169,32 @@ class Track:
         self.invalidate()
         await self.resolve()
 
+    def lookup_url(self) -> str:
+        """What :meth:`resolve` extracts for this track."""
+        return self._match.url if self._match is not None else self.query
+
+    def start_default_lookup(self) -> asyncio.Future:
+        """Begin extracting with yt-dlp's default clients; a later :meth:`use_default_clients`
+        takes that extraction over (or finds its result in the cache)."""
+        task = asyncio.ensure_future(_extract(self.lookup_url(), flat=False, default_clients=True))
+        task.add_done_callback(_consume_exception)
+        return task
+
+    async def use_default_clients(self) -> None:
+        """The fast client's URL was refused: look the track up with the default clients."""
+        self.default_clients = True
+        self.stream_url = None
+        for query in {self.query, self.lookup_url()}:
+            _LOOKUPS.pop((query, False))
+        await self.resolve()
+
+    def drop_refused_url(self) -> bool:
+        """While the fast client is refused, forget a URL it made; True if one was dropped."""
+        if not (fast_refused() and is_fast_url(self.stream_url)) or self.stored:
+            return False
+        self.stream_url = None
+        return True
+
     def invalidate(self) -> None:
         """The stream URL didn't work: forget it, and anything remembered about it."""
         self.stream_url = None
@@ -1175,14 +1236,18 @@ class Track:
         info = None
         if match := await self._song_match():
             try:
-                info = await _extract(match.url, flat=False, plain=self.plain)
+                info = await _extract(
+                    match.url, flat=False, plain=self.plain, default_clients=self.default_clients
+                )
             except YouTubeBlockedError:
                 raise
             except SourceError as e:  # fall back to the plain search below
                 log.info("Video %s for %r unusable (%s); searching", match.video_id, self.title, e)
                 self._match = None
         if info is None:
-            info = await _extract(self.query, flat=False, plain=self.plain)
+            info = await _extract(
+                self.query, flat=False, plain=self.plain, default_clients=self.default_clients
+            )
         if "entries" in info:
             entries = [e for e in info["entries"] if e]
             if not entries:
@@ -2066,7 +2131,7 @@ async def prewarm(spotify: SpotifyResolver | None = None) -> None:
             if uses_fast_clients():  # the fallback path: its JavaScript runtime starts cold
                 await step(
                     "the YouTube fallback lookup",
-                    _extract(PREWARM_VIDEO, flat=False, plain=True),
+                    _extract(PREWARM_VIDEO, flat=False, default_clients=True),
                 )
 
     work = [

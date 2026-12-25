@@ -40,7 +40,7 @@ class CircuitTest(unittest.IsolatedAsyncioTestCase):
         seen = []
 
         async def uncached(query, **kwargs):
-            seen.append((query, kwargs["plain"]))
+            seen.append((query, kwargs["default_clients"]))
             return {"url": "https://x.googlevideo.com/v", "id": "i", "title": "T"}
 
         link = "https://www.youtube.com/watch?v=abcdefghijk"

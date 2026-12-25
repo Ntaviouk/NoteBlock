@@ -19,6 +19,7 @@ import sys
 import tempfile
 import threading
 import time
+from collections.abc import Callable
 from typing import TYPE_CHECKING, NamedTuple
 
 import discord
@@ -34,9 +35,12 @@ from .sources import (
     YouTubeSignInError,
     background_lookups,
     fast_refused,
+    is_fast_url,
     is_youtube_query,
     note_fast_refused,
     private_cookie_copy,
+    url_client,
+    uses_fast_clients,
     youtube_blocked_until,
     ytdlp_cli_args,
 )
@@ -516,6 +520,7 @@ def direct_source(
     filters: FilterSet,
     warm: WarmFFmpeg | None = None,
     native: bool = True,
+    on_refused: Callable[[], None] | None = None,
 ) -> PacketAudio | None:
     """A source that plays ``track`` without a yt-dlp process, None if its format needs one.
 
@@ -538,6 +543,7 @@ def direct_source(
         size=size if isinstance(size, int) and size > 0 else None,
         hedge=True,
         eager=True,
+        on_refused=on_refused,
     )
     if native and native_ok(track, filters):
         return WebmAudio(
@@ -657,9 +663,8 @@ class StartTimings:
     def __init__(self) -> None:
         self.begin = self._last = time.monotonic()
         self.parts = dict.fromkeys(self.STAGES, 0.0)
-        self.wait = (
-            0.0  # seconds the site asked to wait (the download starts at once, see HttpStream)
-        )
+        self.wait = 0.0  # seconds the site asked to wait (not necessarily waited, see HttpStream)
+        self.waited = 0.0  # seconds actually spent waiting because it refused
 
     def mark(self, stage: str) -> None:
         """The time since the previous mark belongs to ``stage``."""
@@ -670,7 +675,7 @@ class StartTimings:
     def line(self, title: str, label: str, via: str) -> str:
         parts = [f"{name} {seconds:.1f}s" for name, seconds in self.parts.items()]
         if self.wait:
-            parts.append(f"site asked to wait {self.wait:.1f}s")
+            parts.append(f"site asked to wait {self.wait:.1f}s (waited {self.waited:.1f}s)")
         total = time.monotonic() - self.begin
         return f"{label} {title} ({via}): {', '.join(parts)}, total {total:.1f}s"
 
@@ -917,6 +922,9 @@ class GuildPlayer:
         self._arm(head)
         self._keep_spare(head)
         window = self.upcoming[:LOOKAHEAD]
+        for track in window:  # looked up with a client that is refused now: do it again
+            if self.cache.path(track) is None and track.drop_refused_url():
+                self._prefetched.discard(track.uid)
         ids = {t.uid for t in window}
         for uid in [u for u in self._lookups if u not in ids]:
             self._lookups.pop(uid).cancel()  # only stops waiting: the lookup itself carries on
@@ -1257,6 +1265,7 @@ class GuildPlayer:
             log.warning("Cached audio of %r is unusable; streaming it instead", track.title)
             self.cache.discard(track)
             timings.mark("file failed")
+        track.drop_refused_url()  # looked up ahead with a client that is refused by now
         warm = self._warm_ffmpeg(track, vc, start)  # starts while the lookup runs
         try:
             await track.resolve()
@@ -1312,6 +1321,22 @@ class GuildPlayer:
         for any reason) through a yt-dlp process."""
         bitrate = self._bitrate(vc)
         refused = False
+        # A fast-client URL that is refused is looked up again with the default clients; that
+        # lookup starts at the first refusal, while the stream still retries.
+        fast = (
+            uses_fast_clients()
+            and not track.plain
+            and not track.default_clients
+            and is_fast_url((track.info or {}).get("url"))
+        )
+        loop = asyncio.get_running_loop()
+        head_start: list[asyncio.Future] = []
+
+        def on_refused() -> None:  # on the network thread
+            loop.call_soon_threadsafe(
+                lambda: head_start or head_start.append(track.start_default_lookup())
+            )
+
         for attempt in (1, 2):  # the second one only after a refused URL was looked up again
             if not direct_kind(track.info):
                 break
@@ -1327,11 +1352,16 @@ class GuildPlayer:
                         filters=self.filters,
                         warm=warm if attempt == 1 else None,
                         native=native,
+                        on_refused=on_refused if fast and attempt == 1 else None,
                     )
                     if timings is not None:
                         timings.mark("stream")
                         timings.wait = max(timings.wait, getattr(source, "wait", 0.0))
-                    if await self._buffered(source):
+                    ready = await self._buffered(source)
+                    if timings is not None:
+                        waited = getattr(getattr(source, "http", None), "waited", 0.0)
+                        timings.waited = max(timings.waited, waited)
+                    if ready:
                         if timings is not None:
                             timings.mark("first audio")
                         return source
@@ -1352,13 +1382,21 @@ class GuildPlayer:
                 break
             # A refused URL: look the track up again with yt-dlp's default clients (a different
             # client gives a different URL), don't reuse the refused one.
-            if status in (401, 403) and not track.plain and not fast_refused():
+            url = (track.info or {}).get("url")
+            if (
+                status in (401, 403)
+                and not (track.plain or track.default_clients or fast_refused())
+                and (url_client(url) is None or is_fast_url(url))
+            ):
                 note_fast_refused()  # the next tracks skip the client that is refused now
-            track.invalidate()
             try:
-                if track.plain:
+                if fast and status in (401, 403):
+                    await track.use_default_clients()
+                elif track.plain:
+                    track.invalidate()
                     await track.resolve()
                 else:
+                    track.invalidate()
                     await track.retry_plain()
             except Exception as e:
                 log.warning("Looking %r up again failed: %s", track.title, e)
@@ -1370,7 +1408,7 @@ class GuildPlayer:
             YTDLPAudio,
             track.source_url or track.query,
             info=None if refused else track.info,  # refused URLs: let yt-dlp extract its own
-            plain=track.plain,
+            plain=track.plain or refused,  # it extracts by itself: not with the refused client
             copy=track.acodec == "opus",
             bitrate=bitrate,
             start=start,

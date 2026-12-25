@@ -128,6 +128,7 @@ class FakeTrack:
     source_url = "https://www.youtube.com/watch?v=abc"
     acodec = "opus"
     plain = False
+    default_clients = False
 
     def __init__(self):
         self.info = {"url": "https://x/a", "protocol": "https"}
