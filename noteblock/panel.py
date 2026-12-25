@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import collections
 import logging
+import re
 import statistics
 import time
 from typing import TYPE_CHECKING
@@ -41,6 +42,10 @@ if TYPE_CHECKING:
 log = logging.getLogger(__name__)
 
 PANEL_INTERVAL = 1.0  # nominal seconds between progress edits (and the shortest 429 back-off)
+SLOW_EDIT = 1.2  # an edit that takes longer (discord.py waits out rate limits inside it) ...
+SLOW_GAP = 1.9  # ... or a logged rate limit puts edits this far apart (every second second) ...
+SLOW_SECONDS = 60.0  # ... for this long, then once a second is tried again
+PREEMPT_AFTER = 0.4  # seconds a redraw waits for a timed edit in flight before cancelling it
 MIN_EDIT_GAP = 0.9  # wall seconds between two edits of one panel, whatever the schedule says
 PAUSED_POLL = 1.0  # seconds between checks (for changes other than the clock) while paused
 GAP_FLOOR = MIN_EDIT_GAP - 0.05  # what refresh() enforces (a wake-up may come a little early)
@@ -78,6 +83,32 @@ def button_labels(labels: str, kind: str, *, paused: bool) -> tuple[str, str, st
     return prev, resume if paused else pause, nxt, stop
 
 
+# channel id -> monotonic time until which its panels edit less often (see _RateLimitWatch)
+_throttled: dict[int, float] = {}
+_EDIT_URL_RE = re.compile(r"/channels/(\d+)/messages/\d+")
+
+
+class _RateLimitWatch(logging.Filter):
+    """Notes discord.py's "We are being rate limited" warnings for message edits; it retries them
+    itself, so nothing else would tell. Never drops a record."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        args = record.args
+        if (
+            isinstance(record.msg, str)
+            and record.msg.startswith("We are being rate limited")
+            and isinstance(args, tuple)
+            and len(args) >= 2
+            and args[0] == "PATCH"
+            and (m := _EDIT_URL_RE.search(str(args[1])))
+        ):
+            _throttled[int(m.group(1))] = time.monotonic() + SLOW_SECONDS
+        return True
+
+
+logging.getLogger("discord.http").addFilter(_RateLimitWatch())
+
+
 def update_latency(old: float, sample: float) -> float:
     """Exponential moving average of the edit round-trip time, kept within its limits."""
     value = old + LATENCY_ALPHA * (sample - old)
@@ -85,21 +116,25 @@ def update_latency(old: float, sample: float) -> float:
 
 
 def next_tick(
-    position: float, speed: float, latency: float, since_last: float | None
+    position: float,
+    speed: float,
+    latency: float,
+    since_last: float | None,
+    gap: float = MIN_EDIT_GAP,
 ) -> tuple[int, float]:
     """(second to show, seconds to sleep before editing) for the next live-clock edit.
 
     ``position`` is in source seconds, ``speed`` the source seconds per wall second. The edit is
     timed so the message lands as the playback position crosses a whole second: sleep until the
     boundary minus ``latency``. ``since_last`` (wall seconds since the previous edit, None if
-    none) keeps edits MIN_EDIT_GAP apart: boundaries that would come too soon are skipped (fast
+    none) keeps edits ``gap`` apart: boundaries that would come too soon are skipped (fast
     filters pass several source seconds per wall second).
     """
     speed = speed if speed > 0 else 1.0
     boundary = int(position) + 1
     while True:
         delay = (boundary - position) / speed - latency
-        if since_last is None or delay >= MIN_EDIT_GAP - since_last:
+        if since_last is None or delay >= gap - since_last:
             return boundary, max(delay, 0.0)
         boundary += 1
 
@@ -154,6 +189,8 @@ class Panel:
         self._samples: collections.deque[float] = collections.deque(maxlen=LATENCY_WINDOW)
         self._last_edit: float | None = None  # monotonic time the last edit started
         self._at: int | None = None  # the whole second the scheduled edit in flight shows
+        self._slow_until = 0.0  # monotonic time until which edits are SLOW_GAP apart
+        self._timed: asyncio.Future | None = None  # the timed (not forced) edit in flight
         self._show_view(self.state())
 
     @property
@@ -283,6 +320,23 @@ class Panel:
             state.shuffle,
         )
 
+    def _gap(self) -> float:
+        """Least wall seconds between two timed edits right now."""
+        channel = getattr(getattr(self.message, "channel", None), "id", None)
+        slow_until = max(self._slow_until, _throttled.get(channel, 0.0))
+        return SLOW_GAP if time.monotonic() < slow_until else MIN_EDIT_GAP
+
+    async def _preempt(self) -> None:
+        """Don't let a redraw queue behind a timed edit that is stuck (rate limit): give it
+        PREEMPT_AFTER to finish, then cancel it."""
+        timed = self._timed
+        if timed is None or timed.done():
+            return
+        await asyncio.wait({timed}, timeout=PREEMPT_AFTER)
+        if not timed.done():
+            self._slow_until = time.monotonic() + SLOW_SECONDS
+            timed.cancel()
+
     async def _run(self) -> None:
         """Edit the clock once per displayed second, timed to land as the second changes."""
         while self.active:
@@ -292,7 +346,9 @@ class Panel:
                     await self.refresh()
                 continue
             since = None if self._last_edit is None else time.monotonic() - self._last_edit
-            at, delay = next_tick(self._raw_position(), self._speed(), self._latency, since)
+            at, delay = next_tick(
+                self._raw_position(), self._speed(), self._latency, since, self._gap()
+            )
             await asyncio.sleep(delay)
             # Woke up early (the playback clock lagged behind the one the delay was computed
             # from): wait the rest, so the edit doesn't announce the second ahead of the audio.
@@ -307,6 +363,8 @@ class Panel:
 
         ``at`` is the whole second the playback clock is meant to show (see :func:`next_tick`).
         """
+        if force:
+            await self._preempt()
         async with self._lock:
             if not self.active or self.message is None:
                 return
@@ -321,11 +379,24 @@ class Panel:
             now = time.monotonic()
             if not force and now < self._quiet_until:
                 return  # rate limited a moment ago: skip this tick
-            if not force and self._last_edit is not None and now - self._last_edit < GAP_FLOOR:
+            floor = self._gap() - (MIN_EDIT_GAP - GAP_FLOOR)
+            if not force and self._last_edit is not None and now - self._last_edit < floor:
                 return  # edited a moment ago: the next scheduled tick will catch up
             self._show_view(state)
+            edit = asyncio.ensure_future(
+                self.message.edit(**self.fields(self.payload(state)), view=self.view)
+            )
+            if not force:
+                self._timed = edit
             try:
-                await self.message.edit(**self.fields(self.payload(state)), view=self.view)
+                await asyncio.wait({edit})
+            except asyncio.CancelledError:
+                edit.cancel()
+                raise
+            if edit.cancelled():  # a redraw took its place (_preempt)
+                return
+            try:
+                edit.result()
             except discord.HTTPException as e:
                 if e.status == 429:  # rate limited: wait it out, the panel is fine
                     delay = _retry_after(e)
@@ -338,8 +409,11 @@ class Panel:
                 self.player.forget_panel(self)
                 return
             done = time.monotonic()
-            self._samples.append(done - now)
-            self._latency = update_latency(self._latency, statistics.median(self._samples))
+            if done - now > SLOW_EDIT:  # waited out a rate limit, or a bad connection
+                self._slow_until = done + SLOW_SECONDS
+            else:
+                self._samples.append(done - now)
+                self._latency = update_latency(self._latency, statistics.median(self._samples))
             self._last_edit = now
             self._key = key
 
@@ -400,6 +474,7 @@ class Panel:
     async def finish(self, status: str) -> None:
         """Replace the buttons with a static final state (best effort)."""
         self.stop_updates()
+        await self._preempt()
         async with self._lock:
             self.view.stop()  # forget this message's buttons
             if self.message is None:
