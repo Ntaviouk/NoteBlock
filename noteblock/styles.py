@@ -191,6 +191,7 @@ class PanelState:
     kind: str = "track"  # "track" or "radio"
     side: str = "A"  # retro: the cassette side
     paused: bool = False
+    shuffle: bool | None = None  # the shuffle button: on / off; None: no button
     final: bool = False  # static record: no buttons
     url: str | None = None  # link of the title
     thumbnail: str | None = None

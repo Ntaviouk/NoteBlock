@@ -1048,6 +1048,8 @@ class Track:
     uploader: str = ""
     requester: str = ""  # a mention of the member who asked for it
     requester_name: str = ""  # their display name (for footers, where a mention doesn't render)
+    # Place in the order the tracks were queued in: what turning shuffle off goes back to.
+    order: int = field(default=0, repr=False, compare=False)
     stream_url: str | None = None
     source_url: str | None = None  # page URL yt-dlp resolved this track to (what it downloads)
     headers: dict[str, str] = field(default_factory=dict)

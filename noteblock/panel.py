@@ -60,6 +60,7 @@ LABELS = {
     ("symbols", "track"): ("|<<", "||", ">", ">>|", "[]"),
     ("symbols", "radio"): ("<<", "||", ">", ">>", "[]"),
 }
+SHUFFLE_LABELS = {"text": ">< Shuffle", "symbols": "><"}
 
 
 # what to tell the user privately after "previous" (see GuildPlayer.previous); BACK and
@@ -194,6 +195,9 @@ class Panel:
             filter_text=getattr(player, "filter_label", None),
             side=self.side,
             paused=paused,
+            shuffle=player.shuffle
+            if not final and getattr(player, "shuffle_available", False)
+            else None,
             final=final,
             url=track.webpage_url,
             thumbnail=track.thumbnail,
@@ -248,7 +252,7 @@ class Panel:
 
     def _show_view(self, state: PanelState) -> None:
         """Bring the buttons in line with ``state`` (before every edit)."""
-        self.view.show(paused=state.paused, labels=self.settings.labels)
+        self.view.show(paused=state.paused, labels=self.settings.labels, shuffle=state.shuffle)
 
     def _adopt(self, message: discord.Message | discord.WebhookMessage) -> None:
         """Edit through a partial message so edits use the bot token: the followup message of a
@@ -271,7 +275,13 @@ class Panel:
         self._task = asyncio.create_task(self._run(), name=f"panel-{self.player.guild.id}")
 
     def _key_of(self, state: PanelState) -> tuple:
-        return (self.settings.style, self.settings.labels, self.payload(state).key(), state.paused)
+        return (
+            self.settings.style,
+            self.settings.labels,
+            self.payload(state).key(),
+            state.paused,
+            state.shuffle,
+        )
 
     async def _run(self) -> None:
         """Edit the clock once per displayed second, timed to land as the second changes."""
@@ -474,10 +484,18 @@ class PlayerControls(SafeErrors, discord.ui.View):
     def __init__(self) -> None:
         super().__init__(timeout=None)
 
-    def show(self, *, paused: bool, labels: str = "text") -> None:
-        prev, pause, nxt, stop = button_labels(labels, "track", paused=paused)
-        self.previous.label, self.pause.label = prev, pause
-        self.skip.label, self.stop_button.label = nxt, stop
+    def show(self, *, paused: bool, labels: str = "text", shuffle: bool | None = None) -> None:
+        """``shuffle``: the state of the shuffle button; None takes the button off."""
+        prev, pause, nxt, _stop = button_labels(labels, "track", paused=paused)
+        self.previous.label, self.pause.label, self.skip.label = prev, pause, nxt
+        button = self.shuffle_button
+        button.label = SHUFFLE_LABELS.get(labels, SHUFFLE_LABELS["text"])
+        button.style = discord.ButtonStyle.success if shuffle else discord.ButtonStyle.secondary
+        if shuffle is None:
+            if button in self.children:
+                self.remove_item(button)
+        elif button not in self.children:
+            self.add_item(button)
 
     @discord.ui.button(label="|<<", custom_id="nb:prev", style=discord.ButtonStyle.secondary)
     async def previous(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
@@ -507,6 +525,20 @@ class PlayerControls(SafeErrors, discord.ui.View):
             finally:
                 await _acknowledge(interaction)
 
+    @discord.ui.button(label="><", custom_id="nb:shuffle", style=discord.ButtonStyle.secondary)
+    async def shuffle_button(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ) -> None:
+        if player := await _guard(interaction):
+            await player.toggle_shuffle()
+
+
+class LegacyControls(SafeErrors, discord.ui.View):
+    """Buttons that panels no longer have but messages posted earlier may still show."""
+
+    def __init__(self) -> None:
+        super().__init__(timeout=None)
+
     @discord.ui.button(label="[]", custom_id="nb:stop", style=discord.ButtonStyle.secondary)
     async def stop_button(
         self, interaction: discord.Interaction, button: discord.ui.Button
@@ -517,6 +549,7 @@ class PlayerControls(SafeErrors, discord.ui.View):
 
 __all__ = [
     "PANEL_COLOR",
+    "LegacyControls",
     "Panel",
     "PanelState",
     "PlayerControls",

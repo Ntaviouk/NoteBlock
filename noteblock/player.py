@@ -7,10 +7,12 @@ import atexit
 import collections
 import functools
 import io
+import itertools
 import json
 import logging
 import os
 import queue
+import random
 import shutil
 import subprocess
 import sys
@@ -698,6 +700,17 @@ class TrackQueue(asyncio.Queue[Track]):
         self._unfinished_tasks += 1
         self._wakeup_next(self._getters)
 
+    def move_to_front(self, index: int) -> None:
+        track = self._queue[index]
+        del self._queue[index]
+        self._queue.appendleft(track)
+
+    def restore_order(self) -> None:
+        """Back to the order the tracks were queued in (:attr:`Track.order`)."""
+        tracks = sorted(self._queue, key=lambda t: t.order)
+        self._queue.clear()
+        self._queue.extend(tracks)
+
 
 class PreviousResult(NamedTuple):
     """Outcome of :meth:`GuildPlayer.previous`: ``none`` (nothing playing), ``back`` (the earlier
@@ -723,6 +736,13 @@ class GuildPlayer:
         self._next = asyncio.Event()
         self._closed = False
         self._keep_history = True  # False: the track that ends is not "played", it went back
+        # Shuffle: the next track is drawn at random and moved to the head of the queue early, so
+        # look-ahead, cache and arming all work on the track that will really play.
+        self.shuffle = False
+        self.rng = random.Random()
+        self._multi = False  # the queue was filled by a multi-track /play (see offer_shuffle)
+        self._order = itertools.count(1)  # stamps Track.order
+        self._keep_order = False  # "previous": the track after the earlier one is the one left
         self._swap_lock = asyncio.Lock()
         # The next track's file, already opened in FFmpeg and pre-buffered (it idles on a full
         # pipe), so a skip or a track change only has to hand it to the voice client.
@@ -801,6 +821,9 @@ class GuildPlayer:
         return self.queue._queue[0] if self.queue._queue else None
 
     def add(self, track: Track) -> None:
+        if self.queue.empty():  # what an earlier playlist offered is over
+            self._multi = False
+        track.order = next(self._order)
         self.queue.put_nowait(track)
         self._plan()
         if self.settings.quiet and self.panel is not None:  # nothing else announces the queue
@@ -808,6 +831,36 @@ class GuildPlayer:
                 self._refresh_task = asyncio.create_task(
                     self._refresh_panel(force=False), name=f"queue-refresh-{self.guild.id}"
                 )
+
+    # ------------------------------------------------------------------ shuffle
+
+    @property
+    def shuffle_available(self) -> bool:
+        """Whether the panel offers shuffle (and, when it is on, whether it has an effect)."""
+        return self._multi and self.queue.qsize() >= 2
+
+    def offer_shuffle(self) -> None:
+        """The tracks just added came from one playlist, album, artist, ..."""
+        self._multi = True
+        if self.shuffle and (self.current is not None or self.opening):
+            self._pick_next()
+            self._plan()
+
+    async def toggle_shuffle(self) -> None:
+        self.shuffle = not self.shuffle
+        if self.shuffle:
+            self._pick_next()
+        else:
+            self.queue.restore_order()
+        self._plan()
+        await self._refresh_panel()
+
+    def _pick_next(self) -> None:
+        """With shuffle on, move a random upcoming track to the head of the queue."""
+        if not (self.shuffle and self.shuffle_available):
+            return
+        self.queue.restore_order()  # an earlier draw that didn't play goes back first
+        self.queue.move_to_front(self.rng.randrange(self.queue.qsize()))
 
     async def _say(
         self,
@@ -838,6 +891,7 @@ class GuildPlayer:
     def clear(self) -> int:
         """Drop all upcoming tracks (the current one keeps playing); returns how many."""
         removed = 0
+        self._multi = False
         while not self.queue.empty():
             self.queue.get_nowait()
             removed += 1
@@ -915,7 +969,9 @@ class GuildPlayer:
 
     def _arm(self, head: Track | None) -> None:
         """Open the queue's head from its cached file ahead of its turn (once the file exists)."""
-        if self._armed is not None and self._armed[0] is not head:
+        arming = self._arming
+        stale = arming is not None and not arming[1].done() and arming[0] is not head
+        if stale or (self._armed is not None and self._armed[0] is not head):
             self._drop_armed()
         if head is None or self._armed or self.cache.path(head) is None:
             return
@@ -1397,6 +1453,12 @@ class GuildPlayer:
                 await self.destroy()
                 return
 
+            # Draw what follows this track now, before it even opens: the next one is then
+            # known (also if this one fails) and can be prepared while this one plays.
+            keep_order, self._keep_order = self._keep_order, False
+            if not keep_order:
+                self._pick_next()
+
             try:
                 source = await self._open_loading(track, vc)
             except YouTubeBlockedError as e:
@@ -1572,6 +1634,7 @@ class GuildPlayer:
         self.queue.put_front(track)  # it plays again after the earlier one
         self.queue.put_front(earlier)
         self._keep_history = False  # `track` is not "played" yet: it goes back to the queue
+        self._keep_order = True  # ... and follows `earlier`, shuffle or not
         vc.stop()
         return PreviousResult("back", earlier)
 

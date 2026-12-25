@@ -29,7 +29,7 @@ from .filters import (
     VAPORWAVE_RANGE,
 )
 from .interactions import SafeTree
-from .panel import PlayerControls
+from .panel import LegacyControls, PlayerControls
 from .panel_store import PanelStore, cleanup_stored
 from .player import (
     EMBED_COLOR,
@@ -84,6 +84,7 @@ class NoteBlock(commands.Bot):
         self.radio_browser.session = self.http_session
         self.add_view(PlayerControls())  # the panel buttons keep working across restarts
         self.add_view(RadioControls())
+        self.add_view(LegacyControls())  # the old Stop button of earlier messages
         await self.add_cog(Music(self))
 
         dev_guild = os.getenv("DEV_GUILD_ID")
@@ -271,6 +272,8 @@ class Music(commands.Cog):
 
         for t in tracks:
             player.add(t)
+        if len(tracks) > 1:
+            player.offer_shuffle()
         if msg:
             await interaction.followup.send(msg, suppress_embeds=True)
         if tracks.note:
@@ -419,6 +422,7 @@ class Music(commands.Cog):
             if len(upcoming) > 10:
                 lines.append(f"…and {len(upcoming) - 10} more")
             embed.add_field(name="Up next", value="\n".join(lines)[:1024], inline=False)
+        embed.set_footer(text=f"Shuffle: {'on' if player.shuffle else 'off'}")
         await interaction.response.send_message(embed=embed)
 
     @app_commands.command(name="clear", description="Clear the queue")
