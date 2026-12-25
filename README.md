@@ -66,7 +66,7 @@
 | `/resume` | Resumes a paused track. |
 | `/previous` | Restarts the current track if it has played for more than 5 seconds, otherwise goes back to the previous track. |
 | `/skip` | Skips the current track. |
-| `/queue` | Shows the current track and the first 10 tracks in the queue. |
+| `/queue` | Shows the current track, the first 10 tracks in the queue and whether shuffle is on. |
 | `/clear` | Removes all upcoming tracks from the queue. The current track keeps playing. |
 | `/stop` | Stops playback, clears the queue and leaves the channel. |
 | `/filter ...` | Audio filters, applied live. See [Audio filters](#audio-filters). |
@@ -113,7 +113,9 @@ next: a-ha - Take On Me  |  queue 3  |  bass+5      (small text)
 
 Long titles are shortened with `...`. Retro lines with East Asian or other wide characters are drawn without the right border, because their width can't be relied on in a monospace font. The radio panel has the same four looks (station, country and codec, tags, `LIVE` time, `HIST 3/10`, `OFFLINE`).
 
-The buttons under the panel are labelled `|<< Prev`, `|| Pause` (it turns into `> Play`), `>>| Next` and `[] Stop` (`<< Prev` and `>> Next` for radio), or just `|<<`, `||`, `>>|` and `[]` with the `symbols` setting. Only members who are in the bot's voice channel can use them; everyone else gets a private hint. Only the latest panel of a server has buttons: when a new panel appears, the track ends, or the bot stops or leaves, the previous panel is edited into a static record (STOPPED or FINISHED) without buttons. The buttons keep working after a bot restart as long as the message still has them: a press on a panel with nothing playing answers "Nothing is playing." and removes the buttons. A paused track is never disconnected for idleness.
+The buttons under the panel are labelled `|<< Prev`, `|| Pause` (it turns into `> Play`), `>>| Next` and, after a playlist, `>< Shuffle` (see below), or just `|<<`, `||`, `>>|` and `><` with the `symbols` setting. The radio panel has `<< Prev`, `>> Next` and `[] Stop`. To stop the music use `/stop`. Only members who are in the bot's voice channel can use them; everyone else gets a private hint. Only the latest panel of a server has buttons: when a new panel appears, the track ends, or the bot stops or leaves, the previous panel is edited into a static record (STOPPED or FINISHED) without buttons. The buttons keep working after a bot restart as long as the message still has them: a press on a panel with nothing playing answers "Nothing is playing." and removes the buttons. A paused track is never disconnected for idleness.
+
+`>< Shuffle` appears only when a `/play` added more than one track (a playlist, mix, album, set or artist) and at least two tracks are waiting; it goes away when fewer are left, and single-track adds don't bring it up. Grey means off (the default), green means on. While it is on, the next track is drawn at random from the queue as soon as the current one starts and moved to the top of the queue, so the panel's `next:` line and `/queue` show what will really play. Shuffle only changes which track is next: turning it off puts the remaining tracks back into the order they were added in (including ones added while it was on). `/previous` still goes back to the track you heard before, and then returns to the one you left. The setting lasts until the bot leaves the channel; `/queue` shows it.
 
 All commands are guild-only (they are not available in DMs). The bot's reply messages are written in English; they are string literals in `noteblock/bot.py`, `noteblock/panel.py`, `noteblock/styles.py`, `noteblock/player.py` and `noteblock/sources.py`.
 
@@ -130,7 +132,7 @@ The store is capped by `AUDIO_CACHE_MB` (default 500). When a download needs roo
 | Setting | Values | Meaning |
 |---|---|---|
 | Panel style | `compact` (default), `minimal`, `retro`, `card` | How the Now playing panel looks, see above. |
-| Button labels | `text` (default), `symbols` | `\|<< Prev  \|\| Pause  >>\| Next  [] Stop` or `\|<<  \|\|  >>\|  []`. |
+| Button labels | `text` (default), `symbols` | `\|<< Prev  \|\| Pause  >>\| Next  >< Shuffle` or `\|<<  \|\|  >>\|  ><` (radio: `<< Prev  \|\| Pause  >> Next  [] Stop`). |
 | Quiet mode | `on`, `off` (default) | On: `/play` and `/radio` answer only the person who used them ("Queued: ... (position 2)", "Added 12 tracks", "Starting ..."), "loading" is shown inside the panel (status LOADING) and the panel of a finished track is replaced by the next one, so the channel only has the single panel. `/pause`, `/resume`, `/skip`, `/previous`, `/clear`, `/stop` and `/filter` confirmations become private too. Problems that concern everybody (YouTube blocked, a station is down, a track is skipped) are still posted, briefly. Off: public "Loading ...", "Queued ..." and "Added ..." messages. |
 | Sticky panel | `on` (default), `off` | On: when five or more messages were posted below the panel, the bot posts it again at the bottom of the channel and deletes the old message (at most once per 15 seconds). Also keeps a single panel: when the next track's panel is posted, the previous finished panel is deleted (quiet mode does the same). With both sticky and quiet off, finished panels stay in the channel. It needs no extra Discord permission, and no privileged intent: the bot only counts messages, it never reads them. |
 
