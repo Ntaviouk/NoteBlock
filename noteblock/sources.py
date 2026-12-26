@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import atexit
 import base64
 import collections
 import contextlib
@@ -29,7 +30,7 @@ from urllib.parse import parse_qs, urlparse
 import aiohttp
 import yt_dlp
 
-from . import audiostore, ytmusic
+from . import audiostore, streaming, ytmusic
 from .ttlcache import TTLCache
 
 if TYPE_CHECKING:
@@ -80,8 +81,10 @@ FAST_PLAYER_CLIENTS = ("visionos",)
 # Now and then YouTube refuses (HTTP 403) the stream URLs of the fast client for every video for a
 # while: each track then costs a lookup, a refused stream (1.3 s), and a second lookup with the
 # default clients (about 4 s). After such a refusal the default clients are used at once for this
-# long, then the fast one is tried again.
+# long; then the fast one is tried again, in the background (see probe_fast_client), and the time
+# doubles for as long as it stays refused.
 FAST_REFUSED_SECONDS = 10 * 60
+FAST_REFUSED_MAX = 60 * 60
 
 YOUTUBE_HOSTS = {"youtube.com", "m.youtube.com", "music.youtube.com", "youtu.be"}
 SOUNDCLOUD_HOSTS = {"soundcloud.com", "m.soundcloud.com", "on.soundcloud.com"}
@@ -308,6 +311,52 @@ def _cookie_text() -> str | None:
     return os.getenv("YTDLP_COOKIES") or None
 
 
+# Every temp file or directory that holds account cookies is named after its process, so it can be
+# removed when the process ends, and by a later one if that never happened (killed).
+_TEMP_PREFIX = "noteblock-yt-"
+_TEMP_NAME_RE = re.compile(rf"^{_TEMP_PREFIX}(\d+)-")
+
+
+def temp_prefix() -> str:
+    """Name prefix for the temp files and directories of this process."""
+    return f"{_TEMP_PREFIX}{os.getpid()}-"
+
+
+def _process_alive(pid: int) -> bool:
+    if os.name != "posix":  # signal 0 means something else on Windows: assume it runs
+        return True
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except OSError:  # not ours to signal: it exists
+        return True
+    return True
+
+
+def remove_temp_files(*, stale_only: bool = False) -> None:
+    """Delete this process's cookie files; with ``stale_only`` those of processes that are gone."""
+    root = tempfile.gettempdir()
+    try:
+        names = os.listdir(root)
+    except OSError:
+        return
+    for name in names:
+        if not (found := _TEMP_NAME_RE.match(name)):
+            continue
+        pid = int(found.group(1))
+        if (_process_alive(pid) or pid == os.getpid()) if stale_only else pid != os.getpid():
+            continue
+        path = os.path.join(root, name)
+        if os.path.isdir(path):
+            shutil.rmtree(path, ignore_errors=True)
+        else:
+            with contextlib.suppress(OSError):
+                os.remove(path)
+    if not stale_only:
+        _cookie_file.cache_clear()  # the shared file is gone: written again if asked for
+
+
 @functools.cache
 def _cookie_file() -> str | None:
     """Write the normalized cookies to a temp file once, on first use (after logging/.env setup)."""
@@ -321,11 +370,21 @@ def _cookie_file() -> str | None:
     )
     level = logging.INFO if stats.cookies and stats.has_auth else logging.WARNING
     log.log(level, message, stats.cookies, stats.dropped, "yes" if stats.has_auth else "no")
-    with tempfile.NamedTemporaryFile(
-        "w", suffix=".txt", delete=False, encoding="utf-8", newline="\n"
-    ) as f:
-        f.write(text)
-    return f.name
+    fd, path = tempfile.mkstemp(prefix=temp_prefix(), suffix=".txt")
+    os.close(fd)  # reopened by name: an open handle would stop the removal on Windows
+    written = False
+    try:
+        with open(path, "w", encoding="utf-8", newline="\n") as f:
+            f.write(text)
+        written = True
+    finally:
+        if not written:
+            with contextlib.suppress(OSError):
+                os.remove(path)
+    return path
+
+
+atexit.register(remove_temp_files)
 
 
 def cookies_mode() -> str:
@@ -341,7 +400,9 @@ def load_cookies() -> str | None:
     """Load the YouTube cookies now (logging the result); later calls reuse the same file.
 
     With ``YTDLP_COOKIES_MODE=off`` nothing is loaded (and no file is written).
+    Cookie files that an earlier, killed process left behind are removed.
     """
+    remove_temp_files(stale_only=True)
     if cookies_mode() == "off":
         log.info("YouTube cookies are turned off (YTDLP_COOKIES_MODE=off)")
         return None
@@ -421,6 +482,9 @@ def _configured_clients() -> list[str]:
 
 
 _fast_refused_until = 0.0
+_fast_strikes = 0  # refusals in a row, without the fast client having worked in between
+_fast_probe: asyncio.Task | None = None
+_PROBING: contextvars.ContextVar[bool] = contextvars.ContextVar("noteblock_probe", default=False)
 
 
 def fast_refused() -> bool:
@@ -430,15 +494,73 @@ def fast_refused() -> bool:
 
 def note_fast_refused() -> None:
     """A stream URL of the fast client was refused: use the default clients for a while."""
-    global _fast_refused_until
+    global _fast_refused_until, _fast_strikes
     if not uses_fast_clients():
         return
-    if not fast_refused():
+    opening = not fast_refused()
+    if opening:
+        _fast_strikes = min(_fast_strikes + 1, 10)
+    seconds = min(FAST_REFUSED_SECONDS * 2 ** max(_fast_strikes - 1, 0), FAST_REFUSED_MAX)
+    if opening:
         log.info(
             "The fast YouTube client's URLs are refused; using the default clients for %d minutes",
-            FAST_REFUSED_SECONDS // 60,
+            seconds // 60,
         )
-    _fast_refused_until = time.monotonic() + FAST_REFUSED_SECONDS
+    _fast_refused_until = max(_fast_refused_until, time.monotonic() + seconds)
+
+
+def _url_served(info: dict) -> bool:
+    """Whether the server hands out the first bytes of ``info``'s stream URL (blocking)."""
+    if streaming.direct_kind(info) != "http":
+        return True  # nothing that can be checked
+    stream = streaming.HttpStream(info["url"], streaming.request_headers(info), chunk_size=1024)
+    try:
+        stream.open(timeout=10)
+    except streaming.StreamError as e:
+        return e.status not in (401, 403)
+    except TimeoutError:
+        return True  # a slow network says nothing about the client
+    finally:
+        stream.close()
+    return True
+
+
+async def _check_fast_url(info: dict) -> bool:
+    global _fast_refused_until, _fast_strikes
+    served = await asyncio.to_thread(_url_served, info)
+    if served:
+        _fast_refused_until, _fast_strikes = 0.0, 0
+    else:
+        note_fast_refused()
+    return served
+
+
+async def probe_fast_client() -> None:
+    """See whether the fast client works again, so no listener has to find out."""
+    _PROBING.set(True)  # this task's own context
+    with background_lookups():
+        try:
+            _LOOKUPS.pop((PREWARM_VIDEO, False))
+            await _check_fast_url(await _extract(PREWARM_VIDEO, flat=False))
+        except Exception as e:
+            log.info("Checking the fast YouTube client failed: %s", e)
+            note_fast_refused()
+
+
+def _avoid_fast_client() -> bool:
+    """Whether a YouTube lookup should skip the fast client. When the time of a refusal is over,
+    this starts the background check and keeps the default clients until it has answered."""
+    global _fast_probe
+    if _PROBING.get():
+        return False
+    if fast_refused():
+        return True
+    over = 0 < _fast_refused_until <= time.monotonic()
+    if not (_fast_strikes and over and uses_fast_clients()):
+        return False
+    if not youtube_blocked() and (_fast_probe is None or _fast_probe.done()):
+        _fast_probe = asyncio.ensure_future(probe_fast_client())
+    return True
 
 
 def url_client(url: str | None) -> str | None:
@@ -751,7 +873,7 @@ async def _extract(
 
     ``playlist`` extracts the list of a ``watch?v=...&list=...`` link instead of just its video.
     """
-    if not plain and fast_refused() and is_youtube_query(query):
+    if not plain and is_youtube_query(query) and _avoid_fast_client():
         default_clients = True
     variant = _variant(plain, default_clients)
     if not playlist and (cached := _LOOKUPS.get((query, variant))) is not None:
@@ -837,7 +959,7 @@ def _extract_with_cookies(video_id: str, *, plain: bool, quiet_errors: bool) -> 
     can't overwrite the shared file. The default clients are used: the fast one ignores cookies.
     """
     url = f"https://www.youtube.com/watch?v={video_id}"
-    with tempfile.TemporaryDirectory(prefix="noteblock-cookies-") as directory:
+    with tempfile.TemporaryDirectory(prefix=temp_prefix()) as directory:
         copy = private_cookie_copy(directory)
         if not copy:
             return None
@@ -2123,11 +2245,17 @@ async def prewarm(spotify: SpotifyResolver | None = None) -> None:
             check=False,
         )
 
+    async def lookup() -> None:
+        info = await _extract(PREWARM_VIDEO, flat=False)
+        # Refused from the start: the first track then goes to the default clients at once.
+        if uses_fast_clients() and info and is_fast_url(info.get("url")):
+            await _check_fast_url(info)
+
     async def youtube() -> None:
         if youtube_blocked():
             return
         with background_lookups():  # whatever YouTube answers must never open the breaker
-            await step("the YouTube lookup", _extract(PREWARM_VIDEO, flat=False))
+            await step("the YouTube lookup", lookup())
             if uses_fast_clients():  # the fallback path: its JavaScript runtime starts cold
                 await step(
                     "the YouTube fallback lookup",

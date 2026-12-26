@@ -39,6 +39,7 @@ from .sources import (
     is_youtube_query,
     note_fast_refused,
     private_cookie_copy,
+    temp_prefix,
     url_client,
     uses_fast_clients,
     youtube_blocked_until,
@@ -592,7 +593,7 @@ class YTDLPAudio(BufferedOpusAudio):
         self._init_buffer(start, filters)
         # With "-o -" yt-dlp still writes fragment files (DASH/HLS) into its working directory,
         # so give every process its own scratch directory and delete it on cleanup.
-        self._workdir: str | None = tempfile.mkdtemp(prefix="noteblock-")
+        self._workdir: str | None = tempfile.mkdtemp(prefix=temp_prefix())
         self._ytdlp: subprocess.Popen | None = None
         self.last_error = ""  # the end of yt-dlp's stderr, kept when it is stopped
         try:

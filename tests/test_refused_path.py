@@ -31,6 +31,7 @@ class CircuitPatch(unittest.IsolatedAsyncioTestCase):
         sources._INFLIGHT.clear()
         for patch in (
             mock.patch.object(sources, "_fast_refused_until", 0.0),
+            mock.patch.object(sources, "_fast_strikes", 0),
             mock.patch.object(sources, "uses_fast_clients", return_value=True),
             mock.patch.object(player, "uses_fast_clients", return_value=True),
         ):
@@ -200,7 +201,7 @@ class AdaptivePanelTest(unittest.IsolatedAsyncioTestCase):
         )
         shown = panel.Panel(owner, track, "A")
         shown.message = Message()
-        self.addCleanup(panel._throttled.clear)
+        self.addCleanup(panel._backoffs.clear)
         return shown, owner
 
     async def test_a_slow_edit_halves_the_cadence_for_a_while(self):
@@ -210,7 +211,7 @@ class AdaptivePanelTest(unittest.IsolatedAsyncioTestCase):
         with mock.patch.object(panel, "SLOW_EDIT", 0.01):
             await shown.refresh()
         self.assertEqual(shown._gap(), panel.SLOW_GAP)
-        shown._slow_until = time.monotonic() - 1
+        shown._backoff().until = time.monotonic() - 1
         self.assertEqual(shown._gap(), panel.MIN_EDIT_GAP)
 
     async def test_a_logged_rate_limit_of_the_channel_counts_too(self):
