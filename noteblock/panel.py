@@ -42,9 +42,18 @@ if TYPE_CHECKING:
 log = logging.getLogger(__name__)
 
 PANEL_INTERVAL = 1.0  # nominal seconds between progress edits (and the shortest 429 back-off)
-SLOW_EDIT = 1.2  # an edit that takes longer (discord.py waits out rate limits inside it) ...
+SLOW_EDIT = 1.0  # an edit that takes longer (discord.py waits out rate limits inside it) ...
 SLOW_GAP = 1.9  # ... or a logged rate limit puts edits this far apart (every second second) ...
-SLOW_SECONDS = 60.0  # ... for this long, then once a second is tried again
+SLOW_SECONDS = 60.0  # ... for this long, doubled for each further episode ...
+SLOW_MAX = 300.0  # ... up to this, then once a second is tried again
+SLOW_EPISODE = 10.0  # signs of trouble this close together are the same episode
+SLOW_CALM = 10 * 60.0  # this long without trouble and the next episode starts over
+# Discord allows very few edits of a message older than an hour (error 30046; on the production
+# host every one of 5300 rate limits was a panel that had passed that age, at exactly 1 h 0 m 4 s).
+# So a live panel is posted again, silently, before it gets there.
+ROTATE_AFTER = 55 * 60.0  # age of the message
+ROTATE_RETRY = 10 * 60.0  # a failed re-post (no permission to send) is tried again after this
+OLD_GAP = 9.9  # ... and until then an old message is edited this rarely
 PREEMPT_AFTER = 0.4  # seconds a redraw waits for a timed edit in flight before cancelling it
 MIN_EDIT_GAP = 0.9  # wall seconds between two edits of one panel, whatever the schedule says
 PAUSED_POLL = 1.0  # seconds between checks (for changes other than the clock) while paused
@@ -83,8 +92,26 @@ def button_labels(labels: str, kind: str, *, paused: bool) -> tuple[str, str, st
     return prev, resume if paused else pause, nxt, stop
 
 
-# channel id -> monotonic time until which its panels edit less often (see _RateLimitWatch)
-_throttled: dict[int, float] = {}
+class Backoff:
+    """Until when the panels of one channel edit less often; longer the more it happens."""
+
+    def __init__(self) -> None:
+        self.until = 0.0  # monotonic time
+        self.level = 0  # episodes in a row
+        self._last = float("-inf")
+
+    def strike(self, now: float) -> None:
+        """A rate limit or a slow edit was seen at ``now``."""
+        if now - self._last >= SLOW_EPISODE:
+            if now - self.until > SLOW_CALM:
+                self.level = 0
+            self.level = min(self.level + 1, 10)
+            self._last = now
+        self.until = max(self.until, now + min(SLOW_SECONDS * 2 ** (self.level - 1), SLOW_MAX))
+
+
+# channel id -> its Backoff: the panel is replaced with every track, the channel's limits are not
+_backoffs: dict[int, Backoff] = {}
 _EDIT_URL_RE = re.compile(r"/channels/(\d+)/messages/\d+")
 
 
@@ -102,7 +129,7 @@ class _RateLimitWatch(logging.Filter):
             and args[0] == "PATCH"
             and (m := _EDIT_URL_RE.search(str(args[1])))
         ):
-            _throttled[int(m.group(1))] = time.monotonic() + SLOW_SECONDS
+            _backoffs.setdefault(int(m.group(1)), Backoff()).strike(time.monotonic())
         return True
 
 
@@ -189,7 +216,9 @@ class Panel:
         self._samples: collections.deque[float] = collections.deque(maxlen=LATENCY_WINDOW)
         self._last_edit: float | None = None  # monotonic time the last edit started
         self._at: int | None = None  # the whole second the scheduled edit in flight shows
-        self._slow_until = 0.0  # monotonic time until which edits are SLOW_GAP apart
+        self._own_backoff = Backoff()  # for a message whose channel is unknown
+        self._born: float | None = None  # Unix time the message was posted
+        self._rotate_after = 0.0  # monotonic time before which it isn't posted again
         self._timed: asyncio.Future | None = None  # the timed (not forced) edit in flight
         self._show_view(self.state())
 
@@ -298,6 +327,11 @@ class Panel:
         partial = getattr(channel, "get_partial_message", None)
         self.message = partial(message.id) if partial else message
         self.below = 0
+        ident = getattr(message, "id", None)
+        if isinstance(ident, int) and ident > 1 << 50:  # a real snowflake carries its own age
+            self._born = discord.utils.snowflake_time(ident).timestamp()
+        else:
+            self._born = time.time()
         store = getattr(getattr(self.player, "bot", None), "panel_store", None)
         channel_id = getattr(channel, "id", None)
         if store is not None and channel_id is not None:
@@ -320,11 +354,22 @@ class Panel:
             state.shuffle,
         )
 
+    def _backoff(self) -> Backoff:
+        channel = getattr(getattr(self.message, "channel", None), "id", None)
+        if channel is None:
+            return self._own_backoff
+        return _backoffs.setdefault(channel, Backoff())
+
+    def _aged(self) -> bool:
+        """Whether the message is close to the age from which Discord limits its edits."""
+        return self._born is not None and time.time() - self._born >= ROTATE_AFTER
+
     def _gap(self) -> float:
         """Least wall seconds between two timed edits right now."""
-        channel = getattr(getattr(self.message, "channel", None), "id", None)
-        slow_until = max(self._slow_until, _throttled.get(channel, 0.0))
-        return SLOW_GAP if time.monotonic() < slow_until else MIN_EDIT_GAP
+        now = time.monotonic()
+        if self._aged() and now < self._rotate_after:
+            return OLD_GAP
+        return SLOW_GAP if now < self._backoff().until else MIN_EDIT_GAP
 
     async def _preempt(self) -> None:
         """Don't let a redraw queue behind a timed edit that is stuck (rate limit): give it
@@ -334,7 +379,7 @@ class Panel:
             return
         await asyncio.wait({timed}, timeout=PREEMPT_AFTER)
         if not timed.done():
-            self._slow_until = time.monotonic() + SLOW_SECONDS
+            self._backoff().strike(time.monotonic())
             timed.cancel()
 
     async def _run(self) -> None:
@@ -349,7 +394,8 @@ class Panel:
             at, delay = next_tick(
                 self._raw_position(), self._speed(), self._latency, since, self._gap()
             )
-            await asyncio.sleep(delay)
+            # never zero: a tick that was skipped (rate limit) must not spin until the next second
+            await asyncio.sleep(max(delay, WAKE_SLACK))
             # Woke up early (the playback clock lagged behind the one the delay was computed
             # from): wait the rest, so the edit doesn't announce the second ahead of the audio.
             rest = (at - self._raw_position()) / self._speed() - self._latency
@@ -382,6 +428,13 @@ class Panel:
             floor = self._gap() - (MIN_EDIT_GAP - GAP_FLOOR)
             if not force and self._last_edit is not None and now - self._last_edit < floor:
                 return  # edited a moment ago: the next scheduled tick will catch up
+            if self._aged() and now >= self._rotate_after:
+                # its own task: stopping the updates must not abandon a message half posted
+                if await asyncio.shield(asyncio.ensure_future(self._repost(state, silent=True))):
+                    self._last_edit = now
+                else:
+                    self._rotate_after = time.monotonic() + ROTATE_RETRY
+                return
             self._show_view(state)
             edit = asyncio.ensure_future(
                 self.message.edit(**self.fields(self.payload(state)), view=self.view)
@@ -410,7 +463,7 @@ class Panel:
                 return
             done = time.monotonic()
             if done - now > SLOW_EDIT:  # waited out a rate limit, or a bad connection
-                self._slow_until = done + SLOW_SECONDS
+                self._backoff().strike(done)
             else:
                 self._samples.append(done - now)
                 self._latency = update_latency(self._latency, statistics.median(self._samples))
@@ -434,30 +487,41 @@ class Panel:
     async def resend(self) -> bool:
         """Post the panel again at the bottom of its channel and delete the old message."""
         async with self._lock:
-            old = self.message
-            if not self.active or old is None:
+            if not self.active or self.message is None:
                 return False
-            state = self.state()
-            old_view, view = self.view, self._new_view()
-            self.view = view
-            self._show_view(state)
-            try:
-                message = await old.channel.send(
-                    **self.fields(self.payload(state)), view=view, suppress_embeds=False
-                )
-            except discord.HTTPException as e:
-                log.info("Can't move the panel to the bottom: %s", e)
-                view.stop()
-                self.view = old_view
-                return False
+            return await self._repost(self.state())
+
+    async def _repost(self, state: PanelState, *, silent: bool = False) -> bool:
+        """:meth:`resend` with the lock held; ``silent`` posts without a notification."""
+        old = self.message
+        old_view, view = self.view, self._new_view()
+        self.view = view
+        self._show_view(state)
+        try:
+            message = await old.channel.send(
+                **self.fields(self.payload(state)),
+                view=view,
+                suppress_embeds=False,
+                silent=silent,
+            )
+        except discord.HTTPException as e:
+            log.info("Can't move the panel to the bottom: %s", e)
+            view.stop()
+            self.view = old_view
+            return False
+        if not self.active:  # retired while it was being posted: the old message stays
+            view.stop()
+            self.view = old_view
+            old = message
+        else:
             old_view.stop()
             self._adopt(message)
             self._key = self._key_of(state)
-            try:
-                await old.delete()
-            except discord.HTTPException as e:
-                log.info("Can't delete the old panel: %s", e)
-            return True
+        try:
+            await old.delete()
+        except discord.HTTPException as e:
+            log.info("Can't delete the old panel: %s", e)
+        return True
 
     def stop_updates(self) -> None:
         """Make the panel inert right away: no more edits, no updater task."""
