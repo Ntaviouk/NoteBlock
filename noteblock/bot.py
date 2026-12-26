@@ -6,6 +6,7 @@ import asyncio
 import logging
 import os
 import random
+import signal
 import ssl
 import sys
 from pathlib import Path
@@ -685,6 +686,18 @@ def cap_reconnect_backoff(limit: float = RECONNECT_MAX_DELAY) -> None:
     voice_state.ExponentialBackoff = CappedBackoff
 
 
+def clean_up_on_sigterm() -> None:
+    """A service manager stops the bot with SIGTERM, which skips ``atexit``: remove the cookie
+    files first, then die of the signal as before."""
+
+    def handle(signum, frame) -> None:
+        sources.remove_temp_files()
+        signal.signal(signum, signal.SIG_DFL)
+        os.kill(os.getpid(), signum)
+
+    signal.signal(signal.SIGTERM, handle)
+
+
 def main() -> None:
     load_dotenv()
     discord.utils.setup_logging(level=logging.INFO)
@@ -694,6 +707,7 @@ def main() -> None:
     cache.wipe_all()  # temp audio files an earlier run left behind (the stored audio stays)
     audiostore.STORE.sweep()
     sources.load_cookies()  # logs whether YouTube cookies were found
+    clean_up_on_sigterm()
     sources.check_pot_provider()  # logs whether the PO token provider answers
     cap_reconnect_backoff()
     # Threads that run Python code (lookups, downloads) hold the GIL for 5 ms at a time by

@@ -75,7 +75,7 @@
 
 ### The Now playing panel
 
-When a track starts, the bot posts one panel message: title (a link), artist, a progress bar with elapsed and total time (`LIVE` and the elapsed time when the length is unknown), the status (PAUSED, LOADING), the queue length and the next track. While a track plays the panel is edited every second, and immediately on pause, resume, previous, seek and when tracks are added. All the bot's own text is plain ASCII, no emoji.
+When a track starts, the bot posts one panel message: title (a link), artist, a progress bar with elapsed and total time (`LIVE` and the elapsed time when the length is unknown), the status (PAUSED, LOADING), the queue length and the next track. While a track plays the panel is edited every second, and immediately on pause, resume, previous, seek and when tracks are added. Discord allows only a few edits of a message older than an hour, so a panel that stays live that long (the radio, a very long track) is posted again, without a notification, every 55 minutes and the old message is deleted. All the bot's own text is plain ASCII, no emoji.
 
 A server picks one of four looks with [`/settings`](#settings); `compact` is the default.
 
@@ -353,7 +353,7 @@ The bot reads its configuration from environment variables. For local runs they 
 | `YTDLP_COOKIES_MAX_PER_HOUR` | No | Most extractions per hour that may use the account cookies in `fallback` mode (default 20); over it the video is skipped. |
 | `UPDATE_INTERVAL` | No | Phone hosting only: seconds between checks of the `production` branch (default 60, minimum 10). |
 | `POT_PROVIDER_URL` | No | Base URL of the PO token provider. Set to `http://127.0.0.1:4416` in the Docker image, where the provider is started automatically; empty (the default when running locally) means yt-dlp's own defaults. See [YouTube PO tokens](#youtube-po-tokens). |
-| `YTDLP_PLAYER_CLIENTS` | No | Comma-separated YouTube player clients (`default` = yt-dlp's own choice for the session). With `POT_PROVIDER_URL` set the default is `default,mweb`. Without a provider and without cookies the default is `visionos`, which skips yt-dlp's JavaScript challenge and halves lookup time (on failure the lookup is retried with yt-dlp's defaults); set `default` to turn that off. |
+| `YTDLP_PLAYER_CLIENTS` | No | Comma-separated YouTube player clients (`default` = yt-dlp's own choice for the session). With `POT_PROVIDER_URL` set the default is `default,mweb`. Without a provider and without cookies the default is `visionos`, which skips yt-dlp's JavaScript challenge and halves lookup time (on failure the lookup is retried with yt-dlp's defaults); set `default` to turn that off. While YouTube refuses the `visionos` stream URLs the bot uses yt-dlp's defaults and checks `visionos` again in the background after 10 minutes (doubling up to an hour). |
 | `NOTEBLOCK_DATA_DIR` | No | Where the per-server settings (`settings.json`) are kept (default `~/.local/share/noteblock`). |
 | `AUDIO_CACHE_MB` | No | Disk space for the audio cache (default 500, `0` turns it off). The previous, current and next two tracks of every server are downloaded so `/skip` and going back start instantly. The finished files stay in a persistent store (see [Persistent audio cache](#persistent-audio-cache)); the least recently used ones are removed when the limit is reached. |
 | `NOTEBLOCK_CACHE_DIR` | No | Where that store lives (default `~/.cache/noteblock/audio`; on the phone `/root` is persistent inside proot). |
